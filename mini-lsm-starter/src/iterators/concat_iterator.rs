@@ -12,9 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#![allow(unused_variables)] // TODO(you): remove this lint after implementing this mod
-#![allow(dead_code)] // TODO(you): remove this lint after implementing this mod
-
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -35,11 +32,41 @@ pub struct SstConcatIterator {
 
 impl SstConcatIterator {
     pub fn create_and_seek_to_first(sstables: Vec<Arc<SsTable>>) -> Result<Self> {
-        unimplemented!()
+        let current = sstables
+            .first()
+            .cloned()
+            .map(SsTableIterator::create_and_seek_to_first)
+            .transpose()?;
+        let next_sst_idx = match sstables.get(1) {
+            Some(sst) => sst.sst_id(),
+            None => sstables.len(),
+        };
+        Ok(SstConcatIterator {
+            current,
+            next_sst_idx,
+            sstables,
+        })
     }
 
     pub fn create_and_seek_to_key(sstables: Vec<Arc<SsTable>>, key: KeySlice) -> Result<Self> {
-        unimplemented!()
+        let current_idx = sstables
+            .partition_point(|sst| sst.first_key().as_key_slice() <= key)
+            .saturating_sub(1);
+        let current = sstables
+            .get(current_idx)
+            .cloned()
+            .map(|sst| SsTableIterator::create_and_seek_to_key(sst, key))
+            .transpose()?;
+        let next_sst_idx = current_idx + 1;
+        let mut iter = SstConcatIterator {
+            current,
+            next_sst_idx,
+            sstables,
+        };
+        if !iter.is_valid() {
+            iter.next()?;
+        }
+        Ok(iter)
     }
 }
 
@@ -47,19 +74,38 @@ impl StorageIterator for SstConcatIterator {
     type KeyType<'a> = KeySlice<'a>;
 
     fn key(&self) -> KeySlice<'_> {
-        unimplemented!()
+        self.current
+            .as_ref()
+            .expect("key() called on invalid iterator")
+            .key()
     }
 
     fn value(&self) -> &[u8] {
-        unimplemented!()
+        self.current
+            .as_ref()
+            .expect("value() called on invalid iterator")
+            .value()
     }
 
     fn is_valid(&self) -> bool {
-        unimplemented!()
+        match self.current.as_ref() {
+            Some(sst) => sst.is_valid(),
+            None => false,
+        }
     }
 
     fn next(&mut self) -> Result<()> {
-        unimplemented!()
+        self.current
+            .as_mut()
+            .expect("next() called on invalid iterator")
+            .next()?;
+        if !self.is_valid()
+            && let Some(sst) = self.sstables.get(self.next_sst_idx).cloned()
+        {
+            self.current = Some(SsTableIterator::create_and_seek_to_first(sst)?);
+            self.next_sst_idx += 1;
+        }
+        Ok(())
     }
 
     fn num_active_iterators(&self) -> usize {
