@@ -63,7 +63,7 @@ impl SstConcatIterator {
             next_sst_idx,
             sstables,
         };
-        if !iter.is_valid() {
+        if !iter.is_valid() && iter.sstables.get(iter.next_sst_idx).is_some() {
             iter.next()?;
         }
         Ok(iter)

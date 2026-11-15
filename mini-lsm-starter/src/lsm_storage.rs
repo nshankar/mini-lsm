@@ -30,12 +30,13 @@ use crate::compact::{
     SimpleLeveledCompactionController, SimpleLeveledCompactionOptions, TieredCompactionController,
 };
 use crate::iterators::StorageIterator;
+use crate::iterators::concat_iterator::SstConcatIterator;
 use crate::iterators::merge_iterator::MergeIterator;
 use crate::iterators::two_merge_iterator::TwoMergeIterator;
 use crate::key::KeySlice;
 use crate::lsm_iterator::{FusedIterator, LsmIterator};
 use crate::manifest::Manifest;
-use crate::mem_table::MemTable;
+use crate::mem_table::{MemTable, MemTableIterator};
 use crate::mvcc::LsmMvccInner;
 use crate::table::{SsTable, SsTableBuilder, SsTableIterator};
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
@@ -108,6 +109,27 @@ impl LsmStorageState {
     /// All L0 SSTs from newest to oldest.
     fn l0_ssts(&self) -> impl Iterator<Item = &Arc<SsTable>> {
         self.l0_sstables.iter().map(|id| &self.sstables[id])
+    }
+
+    /// SSTs of the given levels (by level number, e.g. `&[1]` for L1, with `0` meaning L0), in
+    /// the order the levels are listed.
+    fn level_ssts<'a>(
+        &'a self,
+        levels: &'a [usize],
+    ) -> impl Iterator<Item = &'a Arc<SsTable>> + 'a {
+        levels.iter().flat_map(move |&level| {
+            let ids = if level == 0 {
+                &self.l0_sstables
+            } else {
+                &self
+                    .levels
+                    .iter()
+                    .find(|(number, _)| *number == level)
+                    .unwrap_or_else(|| panic!("level {level} does not exist"))
+                    .1
+            };
+            ids.iter().map(move |id| &self.sstables[id])
+        })
     }
 }
 
@@ -347,7 +369,8 @@ impl LsmStorageInner {
             return Ok(maybe_val.filter(|v| !v.is_empty()));
         }
 
-        for table in snapshot.l0_ssts() {
+        // L0 is newest first and L1 is older than all of L0, so the first hit is the answer.
+        for table in snapshot.level_ssts(&[0, 1]) {
             let table = Arc::clone(table);
             if _key < table.first_key().raw_ref() || _key > table.last_key().raw_ref() {
                 continue;
@@ -454,6 +477,18 @@ impl LsmStorageInner {
         Ok(())
     }
 
+    fn scan_memtables(
+        snapshot: &LsmStorageState,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+    ) -> MergeIterator<MemTableIterator> {
+        let iters = snapshot
+            .memtables()
+            .map(|memtable| Box::new(memtable.scan(lower, upper)))
+            .collect();
+        MergeIterator::create(iters)
+    }
+
     /// Create an iterator over a range of keys.
     pub fn scan(
         &self,
@@ -461,12 +496,7 @@ impl LsmStorageInner {
         _upper: Bound<&[u8]>,
     ) -> Result<FusedIterator<LsmIterator>> {
         let snapshot = self.snapshot();
-        let mut iters = Vec::new();
-        for memtable in snapshot.memtables() {
-            let iter = memtable.scan(_lower, _upper);
-            iters.push(Box::new(iter));
-        }
-        let merged_memtable_iter = MergeIterator::create(iters);
+        let merged_memtable_iter = Self::scan_memtables(&snapshot, _lower, _upper);
 
         let mut sst_iters = Vec::new();
         for table in snapshot.l0_ssts() {
@@ -499,8 +529,27 @@ impl LsmStorageInner {
         }
         let merged_sst_iter = MergeIterator::create(sst_iters);
 
+        let l1_tables = snapshot.level_ssts(&[1]).cloned().collect::<Vec<_>>();
+        let l1_iter = match _lower {
+            Bound::Included(x) => {
+                SstConcatIterator::create_and_seek_to_key(l1_tables, KeySlice::from_slice(x))?
+            }
+            Bound::Excluded(x) => {
+                let mut iter =
+                    SstConcatIterator::create_and_seek_to_key(l1_tables, KeySlice::from_slice(x))?;
+                if iter.is_valid() && iter.key().raw_ref() == x {
+                    iter.next()?;
+                }
+                iter
+            }
+            Bound::Unbounded => SstConcatIterator::create_and_seek_to_first(l1_tables)?,
+        };
+
         Ok(FusedIterator::new(LsmIterator::new(
-            TwoMergeIterator::create(merged_memtable_iter, merged_sst_iter)?,
+            TwoMergeIterator::create(
+                TwoMergeIterator::create(merged_memtable_iter, merged_sst_iter)?,
+                l1_iter,
+            )?,
             _upper.map(Bytes::copy_from_slice),
         )?))
     }

@@ -86,8 +86,10 @@ impl Block {
         let offsets_start = data.len() - (n_elements + 1) * U16_SIZE; // underflow?
         let offsets_end = data.len() - U16_SIZE;
         let offsets: Vec<u16> = data[offsets_start..offsets_end]
-            .chunks_exact(U16_SIZE)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<U16_SIZE>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
             .collect();
         let data = data[..offsets_start].to_vec();
 
