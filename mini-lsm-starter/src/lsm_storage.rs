@@ -111,13 +111,20 @@ impl LsmStorageState {
         self.l0_sstables.iter().map(|id| &self.sstables[id])
     }
 
-    /// SSTs of the given levels (by level number, e.g. `&[1]` for L1, with `0` meaning L0), in
-    /// the order the levels are listed.
+    /// SSTs of the given levels (by level number, e.g. `Some(&[1])` for L1, with `0` meaning L0),
+    /// in the order the levels are listed. `None` means every level: L0, then each level in
+    /// `levels`, from newest to oldest.
     fn level_ssts<'a>(
         &'a self,
-        levels: &'a [usize],
+        levels: Option<&[usize]>,
     ) -> impl Iterator<Item = &'a Arc<SsTable>> + 'a {
-        levels.iter().flat_map(move |&level| {
+        let level_numbers: Vec<usize> = match levels {
+            Some(levels) => levels.to_vec(),
+            None => std::iter::once(0)
+                .chain(self.levels.iter().map(|(number, _)| *number))
+                .collect(),
+        };
+        level_numbers.into_iter().flat_map(move |level| {
             let ids = if level == 0 {
                 &self.l0_sstables
             } else {
@@ -369,8 +376,7 @@ impl LsmStorageInner {
             return Ok(maybe_val.filter(|v| !v.is_empty()));
         }
 
-        // L0 is newest first and L1 is older than all of L0, so the first hit is the answer.
-        for table in snapshot.level_ssts(&[0, 1]) {
+        for table in snapshot.level_ssts(None) {
             let table = Arc::clone(table);
             if _key < table.first_key().raw_ref() || _key > table.last_key().raw_ref() {
                 continue;
@@ -529,26 +535,36 @@ impl LsmStorageInner {
         }
         let merged_sst_iter = MergeIterator::create(sst_iters);
 
-        let l1_tables = snapshot.level_ssts(&[1]).cloned().collect::<Vec<_>>();
-        let l1_iter = match _lower {
-            Bound::Included(x) => {
-                SstConcatIterator::create_and_seek_to_key(l1_tables, KeySlice::from_slice(x))?
-            }
-            Bound::Excluded(x) => {
-                let mut iter =
-                    SstConcatIterator::create_and_seek_to_key(l1_tables, KeySlice::from_slice(x))?;
-                if iter.is_valid() && iter.key().raw_ref() == x {
-                    iter.next()?;
+        // One concat iterator per level; levels are stored shallowest first, so the newer level
+        // has the smaller index and wins on duplicate keys.
+        let mut level_iters = Vec::new();
+        for (level, _) in &snapshot.levels {
+            let tables = snapshot
+                .level_ssts(Some(&[*level]))
+                .cloned()
+                .collect::<Vec<_>>();
+            let level_iter = match _lower {
+                Bound::Included(x) => {
+                    SstConcatIterator::create_and_seek_to_key(tables, KeySlice::from_slice(x))?
                 }
-                iter
-            }
-            Bound::Unbounded => SstConcatIterator::create_and_seek_to_first(l1_tables)?,
-        };
+                Bound::Excluded(x) => {
+                    let mut iter =
+                        SstConcatIterator::create_and_seek_to_key(tables, KeySlice::from_slice(x))?;
+                    if iter.is_valid() && iter.key().raw_ref() == x {
+                        iter.next()?;
+                    }
+                    iter
+                }
+                Bound::Unbounded => SstConcatIterator::create_and_seek_to_first(tables)?,
+            };
+            level_iters.push(Box::new(level_iter));
+        }
+        let merged_level_iter = MergeIterator::create(level_iters);
 
         Ok(FusedIterator::new(LsmIterator::new(
             TwoMergeIterator::create(
                 TwoMergeIterator::create(merged_memtable_iter, merged_sst_iter)?,
-                l1_iter,
+                merged_level_iter,
             )?,
             _upper.map(Bytes::copy_from_slice),
         )?))

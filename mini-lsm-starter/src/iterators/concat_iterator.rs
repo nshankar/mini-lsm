@@ -37,10 +37,7 @@ impl SstConcatIterator {
             .cloned()
             .map(SsTableIterator::create_and_seek_to_first)
             .transpose()?;
-        let next_sst_idx = match sstables.get(1) {
-            Some(sst) => sst.sst_id(),
-            None => sstables.len(),
-        };
+        let next_sst_idx = 1;
         Ok(SstConcatIterator {
             current,
             next_sst_idx,

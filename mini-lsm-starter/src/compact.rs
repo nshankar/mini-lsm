@@ -22,7 +22,7 @@ mod tiered;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 pub use leveled::{LeveledCompactionController, LeveledCompactionOptions, LeveledCompactionTask};
 use serde::{Deserialize, Serialize};
 pub use simple_leveled::{
@@ -31,7 +31,10 @@ pub use simple_leveled::{
 pub use tiered::{TieredCompactionController, TieredCompactionOptions, TieredCompactionTask};
 
 use crate::iterators::StorageIterator;
+use crate::iterators::concat_iterator::SstConcatIterator;
 use crate::iterators::merge_iterator::MergeIterator;
+use crate::iterators::two_merge_iterator::TwoMergeIterator;
+use crate::key::KeySlice;
 use crate::lsm_storage::{LsmStorageInner, LsmStorageState};
 use crate::table::{SsTable, SsTableBuilder, SsTableIterator};
 
@@ -124,32 +127,72 @@ pub enum CompactionOptions {
     NoCompaction,
 }
 
+fn ssts_by_id(snapshot: &LsmStorageState, ids: &[usize]) -> Result<Vec<Arc<SsTable>>> {
+    ids.iter()
+        .map(|id| {
+            snapshot
+                .sstables
+                .get(id)
+                .cloned()
+                .ok_or_else(|| anyhow!("compaction input sst {id} not found"))
+        })
+        .collect()
+}
+
 impl LsmStorageInner {
     fn compact(&self, task: &CompactionTask) -> Result<Vec<Arc<SsTable>>> {
-        let CompactionTask::ForceFullCompaction {
-            l0_sstables,
-            l1_sstables,
-        } = task
-        else {
-            unimplemented!()
-        };
+        let del_tombstones = task.compact_to_bottom_level();
+        match task {
+            CompactionTask::Leveled(_) => unimplemented!(),
+            CompactionTask::Tiered(_) => unimplemented!(),
+            CompactionTask::Simple(simple) => self.compact_simple(simple, del_tombstones),
+            CompactionTask::ForceFullCompaction {
+                l0_sstables,
+                l1_sstables,
+            } => {
+                let snapshot = self.snapshot();
+                let iters = ssts_by_id(&snapshot, &[l0_sstables.as_slice(), l1_sstables].concat())?
+                    .into_iter()
+                    .map(|table| Ok(Box::new(SsTableIterator::create_and_seek_to_first(table)?)))
+                    .collect::<Result<Vec<_>>>()?;
+                self.compact_from_iter(MergeIterator::create(iters), del_tombstones)
+            }
+        }
+    }
 
+    fn compact_simple(
+        &self,
+        task: &SimpleLeveledCompactionTask,
+        del_tombstones: bool,
+    ) -> Result<Vec<Arc<SsTable>>> {
         let snapshot = self.snapshot();
-        let iters = l0_sstables
-            .iter()
-            .chain(l1_sstables)
-            .map(|id| {
-                let table = snapshot
-                    .sstables
-                    .get(id)
-                    .ok_or_else(|| anyhow!("compaction input sst {id} not found"))?;
-                Ok(Box::new(SsTableIterator::create_and_seek_to_first(
-                    Arc::clone(table),
-                )?))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let mut merged = MergeIterator::create(iters);
+        let lower = SstConcatIterator::create_and_seek_to_first(ssts_by_id(
+            &snapshot,
+            &task.lower_level_sst_ids,
+        )?)?;
+        let upper_tables = ssts_by_id(&snapshot, &task.upper_level_sst_ids)?;
+        match task.upper_level {
+            // L0 files can overlap, so merge them; earlier ids are newer and win.
+            None => {
+                let iters = upper_tables
+                    .into_iter()
+                    .map(|table| Ok(Box::new(SsTableIterator::create_and_seek_to_first(table)?)))
+                    .collect::<Result<Vec<_>>>()?;
+                let upper = MergeIterator::create(iters);
+                self.compact_from_iter(TwoMergeIterator::create(upper, lower)?, del_tombstones)
+            }
+            Some(_) => {
+                let upper = SstConcatIterator::create_and_seek_to_first(upper_tables)?;
+                self.compact_from_iter(TwoMergeIterator::create(upper, lower)?, del_tombstones)
+            }
+        }
+    }
 
+    fn compact_from_iter(
+        &self,
+        mut iter: impl 'static + for<'a> StorageIterator<KeyType<'a> = KeySlice<'a>>,
+        del_tombstones: bool,
+    ) -> Result<Vec<Arc<SsTable>>> {
         let new_builder = || SsTableBuilder::new(self.options.block_size);
         let finish = |builder: SsTableBuilder| -> Result<Arc<SsTable>> {
             let id = self.next_sst_id();
@@ -163,17 +206,17 @@ impl LsmStorageInner {
         let mut output = Vec::new();
         let mut builder = new_builder();
         let mut has_entries = false;
-        while merged.is_valid() {
-            // Tombstones can be dropped: the inputs are all of L0 and L1, so no older version
-            // of the key can survive outside the compaction.
-            if !merged.value().is_empty() {
+        while iter.is_valid() {
+            // Tombstones can only be dropped when no older version of the key can survive
+            // outside the compaction inputs.
+            if !(del_tombstones && iter.value().is_empty()) {
                 if has_entries && builder.estimated_size() >= self.options.target_sst_size {
                     output.push(finish(std::mem::replace(&mut builder, new_builder()))?);
                 }
-                builder.add(merged.key(), merged.value());
+                builder.add(iter.key(), iter.value());
                 has_entries = true;
             }
-            merged.next()?;
+            iter.next()?;
         }
         if has_entries {
             output.push(finish(builder)?);
@@ -186,39 +229,76 @@ impl LsmStorageInner {
         let l0_sstables = snapshot.l0_sstables.clone();
         // levels[0] expected to exist
         let l1_sstables = snapshot.levels[0].1.clone();
+        if snapshot.levels[1..]
+            .iter()
+            .any(|(_, ssts)| !ssts.is_empty())
+        {
+            bail!("force full compaction only supports L0 and L1, but lower levels are non-empty");
+        }
         let task = CompactionTask::ForceFullCompaction {
-            l0_sstables: l0_sstables.clone(),
-            l1_sstables: l1_sstables.clone(),
+            l0_sstables,
+            l1_sstables,
         };
         let ssts = self.compact(&task)?;
+        self.commit_compaction(&task, ssts)
+    }
 
-        {
+    /// Swaps a finished compaction into the live state.
+    ///
+    /// The task is applied to the live state (not the snapshot the task was generated from, which
+    /// may have missed flushes) while holding `state_lock`. The `sstables` map and the files on
+    /// disk are updated here.
+    fn commit_compaction(&self, task: &CompactionTask, ssts: Vec<Arc<SsTable>>) -> Result<()> {
+        let output_ids: Vec<usize> = ssts.iter().map(|sst| sst.sst_id()).collect();
+        let compacted = {
             let _state_guard = self.state_lock.lock();
-            let mut new_state = self.state.read().as_ref().clone();
-            // pop snapshot ssts from new_state
-            new_state.l0_sstables.retain(|id| !l0_sstables.contains(id));
-            for id in l0_sstables.iter().chain(&l1_sstables) {
+            let live = self.snapshot();
+            let (mut new_state, compacted) =
+                match task {
+                    CompactionTask::ForceFullCompaction {
+                        l0_sstables,
+                        l1_sstables,
+                    } => {
+                        let mut new_state = live.as_ref().clone();
+                        // pop snapshot ssts from new_state
+                        new_state.l0_sstables.retain(|id| !l0_sstables.contains(id));
+                        new_state.levels[0].1 = output_ids.clone();
+                        (new_state, [l0_sstables.as_slice(), l1_sstables].concat())
+                    }
+                    CompactionTask::Leveled(_)
+                    | CompactionTask::Tiered(_)
+                    | CompactionTask::Simple(_) => self
+                        .compaction_controller
+                        .apply_compaction_result(&live, task, &output_ids, false),
+                };
+            for id in &compacted {
                 new_state.sstables.remove(id);
             }
-            // push result ssts into new_state
-            let output_ids: Vec<usize> = ssts.iter().map(|sst| sst.sst_id()).collect();
             for sst in ssts {
                 new_state.sstables.insert(sst.sst_id(), sst);
             }
-            new_state.levels[0].1 = output_ids;
             *self.state.write() = Arc::new(new_state);
-        }
+            compacted
+        };
 
         // A crash before this leaves orphan files
         // Readers still holding an old snapshot keep their open file handles on unix.
-        for id in l0_sstables.iter().chain(&l1_sstables) {
+        for id in &compacted {
             std::fs::remove_file(self.path_of_sst(*id))?;
         }
         Ok(())
     }
 
     fn trigger_compaction(&self) -> Result<()> {
-        unimplemented!()
+        let snapshot = self.snapshot();
+        let Some(task) = self
+            .compaction_controller
+            .generate_compaction_task(&snapshot)
+        else {
+            return Ok(());
+        };
+        let ssts = self.compact(&task)?;
+        self.commit_compaction(&task, ssts)
     }
 
     pub(crate) fn spawn_compaction_thread(
@@ -234,8 +314,19 @@ impl LsmStorageInner {
                 let ticker = crossbeam_channel::tick(Duration::from_millis(50));
                 loop {
                     crossbeam_channel::select! {
-                        recv(ticker) -> _ => if let Err(e) = this.trigger_compaction() {
-                            eprintln!("compaction failed: {}", e);
+                        recv(ticker) -> _ => {
+                            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                || this.trigger_compaction(),
+                            ));
+                            match result {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => eprintln!("compaction failed: {}", e),
+                                // A panic means a compaction invariant broke, so fail loudly.
+                                Err(_) => {
+                                    eprintln!("compaction thread panicked, aborting");
+                                    std::process::abort();
+                                }
+                            }
                         },
                         recv(rx) -> _ => return
                     }
