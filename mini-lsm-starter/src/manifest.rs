@@ -12,12 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#![allow(unused_variables)] // TODO(you): remove this lint after implementing this mod
-#![allow(dead_code)] // TODO(you): remove this lint after implementing this mod
-
-use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
+use std::{fs::File, io::Write};
 
 use anyhow::Result;
 use parking_lot::{Mutex, MutexGuard};
@@ -37,12 +35,30 @@ pub enum ManifestRecord {
 }
 
 impl Manifest {
-    pub fn create(_path: impl AsRef<Path>) -> Result<Self> {
-        unimplemented!()
+    pub fn create(path: impl AsRef<Path>) -> Result<Self> {
+        let file = File::create(path)?;
+        Ok(Manifest {
+            file: Arc::new(Mutex::new(file)),
+        })
     }
 
-    pub fn recover(_path: impl AsRef<Path>) -> Result<(Self, Vec<ManifestRecord>)> {
-        unimplemented!()
+    pub fn recover(path: impl AsRef<Path>) -> Result<(Self, Vec<ManifestRecord>)> {
+        let mut manifest_bytes: Vec<u8> = Vec::new();
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        file.read_to_end(&mut manifest_bytes)?;
+        let stream = serde_json::Deserializer::from_slice(manifest_bytes.as_slice())
+            .into_iter::<ManifestRecord>();
+        let manifest_records = stream.collect::<Result<Vec<_>, _>>()?;
+
+        Ok((
+            Manifest {
+                file: Arc::new(Mutex::new(file)),
+            },
+            manifest_records,
+        ))
     }
 
     pub fn add_record(
@@ -53,7 +69,9 @@ impl Manifest {
         self.add_record_when_init(record)
     }
 
-    pub fn add_record_when_init(&self, _record: ManifestRecord) -> Result<()> {
-        unimplemented!()
+    pub fn add_record_when_init(&self, record: ManifestRecord) -> Result<()> {
+        let vec = serde_json::to_vec(&record)?;
+        self.file.lock().write_all(&vec)?;
+        Ok(())
     }
 }
