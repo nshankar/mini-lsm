@@ -149,7 +149,19 @@ impl LsmStorageInner {
                 &task.lower_level_sst_ids,
                 del_tombstones,
             ),
-            CompactionTask::Tiered(_) => unimplemented!(),
+            CompactionTask::Tiered(task) => {
+                let snapshot = self.snapshot();
+                let iters = task
+                    .tiers
+                    .iter()
+                    .map(|(_, ssts)| {
+                        Ok(Box::new(SstConcatIterator::create_and_seek_to_first(
+                            ssts_by_id(&snapshot, ssts)?,
+                        )?))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                self.compact_from_iter(MergeIterator::create(iters), del_tombstones)
+            }
             CompactionTask::Simple(task) => self.compact_upper_into_lower(
                 task.upper_level,
                 &task.upper_level_sst_ids,

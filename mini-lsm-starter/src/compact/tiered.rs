@@ -42,17 +42,72 @@ impl TieredCompactionController {
 
     pub fn generate_compaction_task(
         &self,
-        _snapshot: &LsmStorageState,
+        snapshot: &LsmStorageState,
     ) -> Option<TieredCompactionTask> {
-        unimplemented!()
+        assert!(
+            snapshot.l0_sstables.is_empty(),
+            "should not add l0 ssts in tiered compaction"
+        );
+        let tiers = &snapshot.levels;
+        if tiers.len() < self.options.num_tiers {
+            return None;
+        }
+        let sizes: Vec<usize> = tiers.iter().map(|(_, ssts)| ssts.len()).collect();
+        let prefix = |width: usize| TieredCompactionTask {
+            tiers: tiers[..width].to_vec(),
+            bottom_tier_included: width == tiers.len(),
+        };
+
+        let bottom = *sizes.last()?;
+        let upper: usize = sizes[..sizes.len() - 1].iter().sum();
+        if upper * 100 >= self.options.max_size_amplification_percent * bottom {
+            return Some(prefix(tiers.len()));
+        }
+
+        let mut newer = 0;
+        for width in 1..tiers.len() {
+            newer += sizes[width - 1];
+            if sizes[width] * 100 > (100 + self.options.size_ratio) * newer
+                && width >= self.options.min_merge_width
+            {
+                return Some(prefix(width));
+            }
+        }
+
+        let width = self
+            .options
+            .max_merge_width
+            .map_or(tiers.len(), |max| max.min(tiers.len()));
+        Some(prefix(width))
     }
 
     pub fn apply_compaction_result(
         &self,
-        _snapshot: &LsmStorageState,
-        _task: &TieredCompactionTask,
-        _output: &[usize],
+        snapshot: &LsmStorageState,
+        task: &TieredCompactionTask,
+        output: &[usize],
     ) -> (LsmStorageState, Vec<usize>) {
-        unimplemented!()
+        let mut state = snapshot.clone();
+        let first_tier = task.tiers[0].0;
+        let start = state
+            .levels
+            .iter()
+            .position(|(id, _)| *id == first_tier)
+            .expect("compacted tier missing from state");
+        let end = start + task.tiers.len();
+        assert_eq!(
+            state.levels.get(start..end),
+            Some(task.tiers.as_slice()),
+            "compacted tiers changed during compaction"
+        );
+        let replacement = output.first().map(|&tier_id| (tier_id, output.to_vec()));
+        state.levels.splice(start..end, replacement);
+
+        let compacted = task
+            .tiers
+            .iter()
+            .flat_map(|(_, ssts)| ssts.iter().copied())
+            .collect();
+        (state, compacted)
     }
 }

@@ -101,6 +101,14 @@ impl LsmStorageState {
         }
     }
 
+    fn add_flushed_sst(&mut self, id: usize, flush_to_l0: bool) {
+        if flush_to_l0 {
+            self.l0_sstables.insert(0, id);
+        } else {
+            self.levels.insert(0, (id, vec![id]));
+        }
+    }
+
     /// All memtables from newest to oldest: the current one, then the immutable ones.
     fn memtables(&self) -> impl Iterator<Item = &Arc<MemTable>> {
         std::iter::once(&self.memtable).chain(self.imm_memtables.iter())
@@ -473,7 +481,7 @@ impl LsmStorageInner {
         let removed = new_state.imm_memtables.pop().unwrap();
         debug_assert_eq!(removed.id(), sst_id);
         new_state.sstables.insert(sst_id, Arc::new(sst));
-        new_state.l0_sstables.insert(0, sst_id);
+        new_state.add_flushed_sst(sst_id, self.compaction_controller.flush_to_l0());
         *self.state.write() = Arc::new(new_state);
         Ok(())
     }
