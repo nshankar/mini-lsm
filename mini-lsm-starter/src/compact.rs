@@ -143,9 +143,19 @@ impl LsmStorageInner {
     fn compact(&self, task: &CompactionTask) -> Result<Vec<Arc<SsTable>>> {
         let del_tombstones = task.compact_to_bottom_level();
         match task {
-            CompactionTask::Leveled(_) => unimplemented!(),
+            CompactionTask::Leveled(task) => self.compact_upper_into_lower(
+                task.upper_level,
+                &task.upper_level_sst_ids,
+                &task.lower_level_sst_ids,
+                del_tombstones,
+            ),
             CompactionTask::Tiered(_) => unimplemented!(),
-            CompactionTask::Simple(simple) => self.compact_simple(simple, del_tombstones),
+            CompactionTask::Simple(task) => self.compact_upper_into_lower(
+                task.upper_level,
+                &task.upper_level_sst_ids,
+                &task.lower_level_sst_ids,
+                del_tombstones,
+            ),
             CompactionTask::ForceFullCompaction {
                 l0_sstables,
                 l1_sstables,
@@ -160,18 +170,20 @@ impl LsmStorageInner {
         }
     }
 
-    fn compact_simple(
+    fn compact_upper_into_lower(
         &self,
-        task: &SimpleLeveledCompactionTask,
+        upper_level: Option<usize>,
+        upper_level_sst_ids: &[usize],
+        lower_level_sst_ids: &[usize],
         del_tombstones: bool,
     ) -> Result<Vec<Arc<SsTable>>> {
         let snapshot = self.snapshot();
         let lower = SstConcatIterator::create_and_seek_to_first(ssts_by_id(
             &snapshot,
-            &task.lower_level_sst_ids,
+            lower_level_sst_ids,
         )?)?;
-        let upper_tables = ssts_by_id(&snapshot, &task.upper_level_sst_ids)?;
-        match task.upper_level {
+        let upper_tables = ssts_by_id(&snapshot, upper_level_sst_ids)?;
+        match upper_level {
             // L0 files can overlap, so merge them; earlier ids are newer and win.
             None => {
                 let iters = upper_tables
@@ -252,14 +264,18 @@ impl LsmStorageInner {
         let output_ids: Vec<usize> = ssts.iter().map(|sst| sst.sst_id()).collect();
         let compacted = {
             let _state_guard = self.state_lock.lock();
-            let live = self.snapshot();
+            // Outputs are visible to `apply_compaction_result` so it can order them by key.
+            let mut live = self.snapshot().as_ref().clone();
+            for sst in &ssts {
+                live.sstables.insert(sst.sst_id(), sst.clone());
+            }
             let (mut new_state, compacted) =
                 match task {
                     CompactionTask::ForceFullCompaction {
                         l0_sstables,
                         l1_sstables,
                     } => {
-                        let mut new_state = live.as_ref().clone();
+                        let mut new_state = live.clone();
                         // pop snapshot ssts from new_state
                         new_state.l0_sstables.retain(|id| !l0_sstables.contains(id));
                         new_state.levels[0].1 = output_ids.clone();
