@@ -36,6 +36,7 @@ use crate::iterators::merge_iterator::MergeIterator;
 use crate::iterators::two_merge_iterator::TwoMergeIterator;
 use crate::key::KeySlice;
 use crate::lsm_storage::{LsmStorageInner, LsmStorageState};
+use crate::manifest::ManifestRecord;
 use crate::table::{SsTable, SsTableBuilder, SsTableIterator};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -99,6 +100,21 @@ impl CompactionController {
             }
             (CompactionController::Tiered(ctrl), CompactionTask::Tiered(task)) => {
                 ctrl.apply_compaction_result(snapshot, task, output)
+            }
+            (
+                _,
+                CompactionTask::ForceFullCompaction {
+                    l0_sstables,
+                    l1_sstables,
+                },
+            ) => {
+                let mut state = snapshot.clone();
+                state.l0_sstables.retain(|id| !l0_sstables.contains(id));
+                state.levels[0].1 = output.to_vec();
+                (
+                    state,
+                    [l0_sstables.as_slice(), l1_sstables.as_slice()].concat(),
+                )
             }
             _ => unreachable!(),
         }
@@ -264,7 +280,7 @@ impl LsmStorageInner {
             l1_sstables,
         };
         let ssts = self.compact(&task)?;
-        self.commit_compaction(&task, ssts)
+        self.commit_compaction(task, ssts)
     }
 
     /// Swaps a finished compaction into the live state.
@@ -272,42 +288,32 @@ impl LsmStorageInner {
     /// The task is applied to the live state (not the snapshot the task was generated from, which
     /// may have missed flushes) while holding `state_lock`. The `sstables` map and the files on
     /// disk are updated here.
-    fn commit_compaction(&self, task: &CompactionTask, ssts: Vec<Arc<SsTable>>) -> Result<()> {
+    fn commit_compaction(&self, task: CompactionTask, ssts: Vec<Arc<SsTable>>) -> Result<()> {
         let output_ids: Vec<usize> = ssts.iter().map(|sst| sst.sst_id()).collect();
-        let compacted = {
-            let _state_guard = self.state_lock.lock();
-            // Outputs are visible to `apply_compaction_result` so it can order them by key.
-            let mut live = self.snapshot().as_ref().clone();
-            for sst in &ssts {
-                live.sstables.insert(sst.sst_id(), sst.clone());
-            }
-            let (mut new_state, compacted) =
-                match task {
-                    CompactionTask::ForceFullCompaction {
-                        l0_sstables,
-                        l1_sstables,
-                    } => {
-                        let mut new_state = live.clone();
-                        // pop snapshot ssts from new_state
-                        new_state.l0_sstables.retain(|id| !l0_sstables.contains(id));
-                        new_state.levels[0].1 = output_ids.clone();
-                        (new_state, [l0_sstables.as_slice(), l1_sstables].concat())
-                    }
-                    CompactionTask::Leveled(_)
-                    | CompactionTask::Tiered(_)
-                    | CompactionTask::Simple(_) => self
-                        .compaction_controller
-                        .apply_compaction_result(&live, task, &output_ids, false),
-                };
-            for id in &compacted {
-                new_state.sstables.remove(id);
-            }
-            for sst in ssts {
-                new_state.sstables.insert(sst.sst_id(), sst);
-            }
-            *self.state.write() = Arc::new(new_state);
-            compacted
-        };
+        let compacted =
+            {
+                let state_guard = self.state_lock.lock();
+                // Outputs are visible to `apply_compaction_result` so it can order them by key.
+                let mut live = self.snapshot().as_ref().clone();
+                for sst in &ssts {
+                    live.sstables.insert(sst.sst_id(), sst.clone());
+                }
+                let (mut new_state, compacted) = self
+                    .compaction_controller
+                    .apply_compaction_result(&live, &task, &output_ids, false);
+                for id in &compacted {
+                    new_state.sstables.remove(id);
+                }
+                for sst in ssts {
+                    new_state.sstables.insert(sst.sst_id(), sst);
+                }
+                if let Some(manifest) = self.manifest.as_ref() {
+                    manifest
+                        .add_record(&state_guard, ManifestRecord::Compaction(task, output_ids))?;
+                }
+                *self.state.write() = Arc::new(new_state);
+                compacted
+            };
 
         // A crash before this leaves orphan files
         // Readers still holding an old snapshot keep their open file handles on unix.
@@ -326,7 +332,7 @@ impl LsmStorageInner {
             return Ok(());
         };
         let ssts = self.compact(&task)?;
-        self.commit_compaction(&task, ssts)
+        self.commit_compaction(task, ssts)
     }
 
     pub(crate) fn spawn_compaction_thread(

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
@@ -22,6 +23,8 @@ use parking_lot::{Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 
 use crate::compact::CompactionTask;
+
+const MANIFEST_FILE: &str = "MANIFEST";
 
 pub struct Manifest {
     file: Arc<Mutex<File>>,
@@ -36,7 +39,11 @@ pub enum ManifestRecord {
 
 impl Manifest {
     pub fn create(path: impl AsRef<Path>) -> Result<Self> {
-        let file = File::create(path)?;
+        let manifest_path = path.as_ref().join(MANIFEST_FILE);
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(manifest_path)?;
         Ok(Manifest {
             file: Arc::new(Mutex::new(file)),
         })
@@ -46,8 +53,9 @@ impl Manifest {
         let mut manifest_bytes: Vec<u8> = Vec::new();
         let mut file = std::fs::OpenOptions::new()
             .read(true)
-            .write(true)
-            .open(&path)?;
+            .append(true)
+            .create(true)
+            .open(path.as_ref().join(MANIFEST_FILE))?;
         file.read_to_end(&mut manifest_bytes)?;
         let stream = serde_json::Deserializer::from_slice(manifest_bytes.as_slice())
             .into_iter::<ManifestRecord>();
@@ -70,8 +78,11 @@ impl Manifest {
     }
 
     pub fn add_record_when_init(&self, record: ManifestRecord) -> Result<()> {
-        let vec = serde_json::to_vec(&record)?;
-        self.file.lock().write_all(&vec)?;
+        let mut bytes = serde_json::to_vec(&record)?;
+        bytes.push(b'\n');
+        let mut file = self.file.lock();
+        file.write_all(&bytes)?;
+        file.sync_all()?; // fsync: flush bytes to disk before returning
         Ok(())
     }
 }
