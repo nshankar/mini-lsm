@@ -38,23 +38,24 @@ pub enum ManifestRecord {
 }
 
 impl Manifest {
+    /// Create a new, empty manifest. Fails if one already exists.
     pub fn create(path: impl AsRef<Path>) -> Result<Self> {
-        let manifest_path = path.as_ref().join(MANIFEST_FILE);
         let file = OpenOptions::new()
-            .create(true)
+            .create_new(true)
             .append(true)
-            .open(manifest_path)?;
+            .open(path.as_ref().join(MANIFEST_FILE))?;
         Ok(Manifest {
             file: Arc::new(Mutex::new(file)),
         })
     }
 
+    /// Open an existing manifest and read back its records. Fails if there is no manifest or a
+    /// record does not parse.
     pub fn recover(path: impl AsRef<Path>) -> Result<(Self, Vec<ManifestRecord>)> {
         let mut manifest_bytes: Vec<u8> = Vec::new();
         let mut file = std::fs::OpenOptions::new()
             .read(true)
             .append(true)
-            .create(true)
             .open(path.as_ref().join(MANIFEST_FILE))?;
         file.read_to_end(&mut manifest_bytes)?;
         let stream = serde_json::Deserializer::from_slice(manifest_bytes.as_slice())
@@ -67,6 +68,14 @@ impl Manifest {
             },
             manifest_records,
         ))
+    }
+
+    pub fn create_or_recover(path: impl AsRef<Path>) -> Result<(Self, Vec<ManifestRecord>)> {
+        if path.as_ref().join(MANIFEST_FILE).try_exists()? {
+            Self::recover(path)
+        } else {
+            Ok((Self::create(path)?, Vec::new()))
+        }
     }
 
     pub fn add_record(

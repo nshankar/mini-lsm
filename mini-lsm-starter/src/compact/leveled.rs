@@ -146,8 +146,7 @@ impl LeveledCompactionController {
         })
     }
 
-    /// Removes exactly the task's input SSTs and adds `output` to the lower level. Outside of
-    /// recovery the lower level is re-sorted by first key, which requires every SST in it,
+    /// Outside of recovery the lower level is re-sorted by first key, which requires every SST in it,
     /// including `output`, to be present in `snapshot.sstables`. During manifest replay no SST is
     /// loaded yet, so sorting is left to the caller once recovery has opened the files.
     pub fn apply_compaction_result(

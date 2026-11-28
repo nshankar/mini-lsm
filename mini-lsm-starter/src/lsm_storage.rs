@@ -66,23 +66,6 @@ pub enum WriteBatchRecord<T: AsRef<[u8]>> {
     Del(T),
 }
 
-pub type KeyRange<'a> = (Bound<&'a [u8]>, Bound<&'a [u8]>);
-/// True if range `a` and range `b` share at least one key.
-pub fn range_overlap(a: KeyRange, b: KeyRange) -> bool {
-    !ends_before(a.1, b.0) && !ends_before(b.1, a.0)
-}
-
-/// True if a range ending at `upper` lies entirely before a range starting at `lower`.
-fn ends_before(upper: Bound<&[u8]>, lower: Bound<&[u8]>) -> bool {
-    match (upper, lower) {
-        (Unbounded, _) | (_, Unbounded) => false,
-        (Included(u), Included(l)) => u < l,
-        (Included(u), Excluded(l)) | (Excluded(u), Included(l)) | (Excluded(u), Excluded(l)) => {
-            u <= l
-        }
-    }
-}
-
 impl LsmStorageState {
     fn create(options: &LsmStorageOptions) -> Self {
         let levels = match &options.compaction_options {
@@ -148,16 +131,16 @@ impl LsmStorageState {
         Ok(())
     }
 
-    /// Build the state of the database at `path` (which must exist) by replaying its manifest. A
-    /// missing manifest yields an empty log, which replays to a fresh database. Returns the state,
-    /// the next unused ID, and the manifest handle for future appends.
+    /// Build the state of the database at `path` (which must exist) by replaying its manifest, or
+    /// start a fresh database if there is no manifest. Returns the state, the next unused ID, and
+    /// the manifest handle for future appends.
     fn open_or_recover(
         path: &Path,
         options: &LsmStorageOptions,
         controller: &CompactionController,
         block_cache: &Arc<BlockCache>,
     ) -> Result<(Self, AtomicUsize, Manifest)> {
-        let (manifest, records) = Manifest::recover(path)?;
+        let (manifest, records) = Manifest::create_or_recover(path)?;
         let mut state = Self::create(options);
         let next_id = state.replay_manifest(records, controller) + 1;
         state.open_live_ssts(path, block_cache)?;
@@ -618,69 +601,44 @@ impl LsmStorageInner {
         let snapshot = self.snapshot();
         let merged_memtable_iter = Self::scan_memtables(&snapshot, _lower, _upper);
 
-        let mut sst_iters = Vec::new();
-        for table in snapshot.l0_ssts() {
-            let table = Arc::clone(table);
-            // skip tables that cannot overlap [_lower, _upper] using first_key/last_key,
-            if !range_overlap(
-                (
-                    Bound::Included(table.first_key().raw_ref()),
-                    Bound::Included(table.last_key().raw_ref()),
-                ),
-                (_lower, _upper),
-            ) {
-                continue;
-            }
-            let sst_iter = match _lower {
-                Bound::Included(x) => {
-                    SsTableIterator::create_and_seek_to_key(table, KeySlice::from_slice(x))?
-                }
-                Bound::Excluded(x) => {
-                    let mut iter =
-                        SsTableIterator::create_and_seek_to_key(table, KeySlice::from_slice(x))?;
-                    if iter.is_valid() && iter.key().raw_ref() == x {
-                        iter.next()?;
-                    }
-                    iter
-                }
-                Bound::Unbounded => SsTableIterator::create_and_seek_to_first(table)?,
-            };
-            sst_iters.push(Box::new(sst_iter));
-        }
-        let merged_sst_iter = MergeIterator::create(sst_iters);
+        let seek_key = match _lower {
+            Included(x) | Excluded(x) => KeySlice::from_slice(x),
+            Unbounded => KeySlice::from_slice(&[]),
+        };
+
+        let l0_iters = snapshot
+            .l0_ssts()
+            .filter(|table| table.range_overlap(_lower, _upper))
+            .map(|table| {
+                SsTableIterator::create_and_seek_to_key(Arc::clone(table), seek_key).map(Box::new)
+            })
+            .collect::<Result<Vec<_>>>()?;
 
         // One concat iterator per level; levels are stored shallowest first, so the newer level
         // has the smaller index and wins on duplicate keys.
-        let mut level_iters = Vec::new();
-        for (level, _) in &snapshot.levels {
-            let tables = snapshot
-                .level_ssts(Some(&[*level]))
-                .cloned()
-                .collect::<Vec<_>>();
-            let level_iter = match _lower {
-                Bound::Included(x) => {
-                    SstConcatIterator::create_and_seek_to_key(tables, KeySlice::from_slice(x))?
-                }
-                Bound::Excluded(x) => {
-                    let mut iter =
-                        SstConcatIterator::create_and_seek_to_key(tables, KeySlice::from_slice(x))?;
-                    if iter.is_valid() && iter.key().raw_ref() == x {
-                        iter.next()?;
-                    }
-                    iter
-                }
-                Bound::Unbounded => SstConcatIterator::create_and_seek_to_first(tables)?,
-            };
-            level_iters.push(Box::new(level_iter));
-        }
-        let merged_level_iter = MergeIterator::create(level_iters);
+        let level_iters = snapshot
+            .levels
+            .iter()
+            .map(|(level, _)| {
+                let tables = snapshot.level_ssts(Some(&[*level])).cloned().collect();
+                SstConcatIterator::create_and_seek_to_key(tables, seek_key).map(Box::new)
+            })
+            .collect::<Result<Vec<_>>>()?;
 
-        Ok(FusedIterator::new(LsmIterator::new(
+        let mut iter = LsmIterator::new(
             TwoMergeIterator::create(
-                TwoMergeIterator::create(merged_memtable_iter, merged_sst_iter)?,
-                merged_level_iter,
+                TwoMergeIterator::create(merged_memtable_iter, MergeIterator::create(l0_iters))?,
+                MergeIterator::create(level_iters),
             )?,
             _upper.map(Bytes::copy_from_slice),
-        )?))
+        )?;
+        // The merged iterator yields each key at most once, so one `next` skips an excluded bound.
+        if let Excluded(x) = _lower
+            && iter.is_valid()
+            && iter.key() == x
+        {
+            iter.next()?;
+        }
+        Ok(FusedIterator::new(iter))
     }
 }

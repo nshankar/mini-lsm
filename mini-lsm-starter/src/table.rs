@@ -20,6 +20,7 @@ mod builder;
 mod iterator;
 
 use std::fs::File;
+use std::ops::Bound;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -256,6 +257,20 @@ impl SsTable {
 
     pub fn last_key(&self) -> &KeyBytes {
         &self.last_key
+    }
+
+    pub fn range_overlap(&self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
+        let ends_after_lower = match lower {
+            Bound::Included(l) => self.last_key.raw_ref() >= l,
+            Bound::Excluded(l) => self.last_key.raw_ref() > l,
+            Bound::Unbounded => true,
+        };
+        let starts_before_upper = match upper {
+            Bound::Included(u) => self.first_key.raw_ref() <= u,
+            Bound::Excluded(u) => self.first_key.raw_ref() < u,
+            Bound::Unbounded => true,
+        };
+        ends_after_lower && starts_before_upper
     }
 
     pub fn table_size(&self) -> u64 {
