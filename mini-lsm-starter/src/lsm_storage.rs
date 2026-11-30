@@ -67,51 +67,45 @@ pub enum WriteBatchRecord<T: AsRef<[u8]>> {
 }
 
 impl LsmStorageState {
-    fn create(options: &LsmStorageOptions) -> Self {
-        let levels = match &options.compaction_options {
-            CompactionOptions::Leveled(LeveledCompactionOptions { max_levels, .. })
-            | CompactionOptions::Simple(SimpleLeveledCompactionOptions { max_levels, .. }) => (1
-                ..=*max_levels)
-                .map(|level| (level, Vec::new()))
-                .collect::<Vec<_>>(),
-            CompactionOptions::Tiered(_) => Vec::new(),
-            CompactionOptions::NoCompaction => vec![(1, Vec::new())],
-        };
-        Self {
-            memtable: Arc::new(MemTable::create(0)),
-            imm_memtables: Vec::new(),
-            l0_sstables: Vec::new(),
-            levels,
-            sstables: Default::default(),
-        }
+    /// The smallest ID greater than every ID the manifest mentions.
+    fn recover_next_id(records: &[ManifestRecord]) -> usize {
+        records
+            .iter()
+            .flat_map(|record| match record {
+                ManifestRecord::Flush(id) | ManifestRecord::NewMemtable(id) => {
+                    std::slice::from_ref(id)
+                }
+                ManifestRecord::Compaction(_, output) => output.as_slice(),
+            })
+            .max()
+            .map_or(1, |max_id| max_id + 1)
     }
 
-    /// Replay manifest records in order, updating only `l0_sstables` and `levels`,
-    /// return max observed sst id
-    fn replay_manifest(
+    /// Replay manifest records in order, recording only IDs: `l0_sstables` and `levels` list live
+    /// SSTs without opening them, and `imm_memtables` holds an empty placeholder for each memtable
+    /// that was never flushed, newest first. The caller must open the SSTs and replace every
+    /// placeholder.
+    fn shallow_replay_manifest(
         &mut self,
         records: Vec<ManifestRecord>,
         controller: &CompactionController,
-    ) -> usize {
-        let mut max_id = 0;
+    ) {
         for record in records {
             match record {
                 ManifestRecord::Flush(id) => {
+                    self.imm_memtables.retain(|memtable| memtable.id() != id);
                     self.add_flushed_sst(id, controller.flush_to_l0());
-                    max_id = max_id.max(id);
                 }
                 ManifestRecord::NewMemtable(id) => {
-                    max_id = max_id.max(id);
+                    self.imm_memtables.insert(0, Arc::new(MemTable::create(id)));
                 }
                 ManifestRecord::Compaction(task, output) => {
                     let (new_state, _obsolete) =
                         controller.apply_compaction_result(self, &task, &output, true);
                     *self = new_state;
-                    max_id = output.iter().copied().fold(max_id, usize::max);
                 }
             }
         }
-        max_id
     }
 
     /// Open every SST still referenced by `l0_sstables` or `levels` and insert it into
@@ -141,9 +135,47 @@ impl LsmStorageState {
         block_cache: &Arc<BlockCache>,
     ) -> Result<(Self, AtomicUsize, Manifest)> {
         let (manifest, records) = Manifest::create_or_recover(path)?;
-        let mut state = Self::create(options);
-        let next_id = state.replay_manifest(records, controller) + 1;
+        let next_id = Self::recover_next_id(&records);
+        manifest.add_record_when_init(ManifestRecord::NewMemtable(next_id))?;
+        let memtable = Arc::new(match options.enable_wal {
+            true => MemTable::create_with_wal(
+                next_id,
+                LsmStorageInner::path_of_wal_static(path, next_id),
+            )?,
+            false => MemTable::create(next_id),
+        });
+
+        // Replay starts from the empty level layout of a fresh database.
+        let levels = match &options.compaction_options {
+            CompactionOptions::Leveled(LeveledCompactionOptions { max_levels, .. })
+            | CompactionOptions::Simple(SimpleLeveledCompactionOptions { max_levels, .. }) => {
+                (1..=*max_levels).map(|level| (level, Vec::new())).collect()
+            }
+            CompactionOptions::Tiered(_) => Vec::new(),
+            CompactionOptions::NoCompaction => vec![(1, Vec::new())],
+        };
+        let mut state = Self {
+            memtable,
+            imm_memtables: Vec::new(),
+            l0_sstables: Vec::new(),
+            levels,
+            sstables: HashMap::new(),
+        };
+        state.shallow_replay_manifest(records, controller);
         state.open_live_ssts(path, block_cache)?;
+        if options.enable_wal {
+            state.imm_memtables = state
+                .imm_memtables
+                .iter()
+                .map(|placeholder| {
+                    let id = placeholder.id();
+                    let wal_path = LsmStorageInner::path_of_wal_static(path, id);
+                    Ok(Arc::new(MemTable::recover_from_wal(id, wal_path)?))
+                })
+                .collect::<Result<_>>()?;
+        }
+        // Empty memtables are dropped
+        state.imm_memtables.retain(|memtable| !memtable.is_empty());
         if matches!(controller, CompactionController::Leveled(_)) {
             for (_, ids) in &mut state.levels {
                 ids.sort_by(|a, b| {
@@ -154,8 +186,6 @@ impl LsmStorageState {
             }
         }
 
-        // The memtable from `create` has the hardcoded ID 0, which may already be a live SST.
-        state.memtable = Arc::new(MemTable::create(next_id));
         Ok((state, AtomicUsize::new(next_id + 1), manifest))
     }
 
@@ -298,25 +328,32 @@ impl MiniLsm {
         self.compaction_notifier.send(()).ok();
         self.flush_notifier.send(()).ok();
 
-        let handle = self.flush_thread.lock().take();
-        if let Some(handle) = handle {
-            handle.join().expect("Flush synchronization failure.");
+        let flush_handle = self.flush_thread.lock().take();
+        if let Some(flush_handle) = flush_handle {
+            flush_handle.join().expect("Flush synchronization failure.");
         }
 
-        if !self.inner.state.read().memtable.is_empty() {
-            self.inner
-                .force_freeze_memtable(&self.inner.state_lock.lock())?;
+        let compaction_handle = self.compaction_thread.lock().take();
+        if let Some(compaction_handle) = compaction_handle {
+            compaction_handle
+                .join()
+                .expect("Compaction synchronization failure.");
         }
 
-        while {
-            let snapshot = self.inner.state.read();
-            !snapshot.imm_memtables.is_empty()
-        } {
-            self.inner.force_flush_next_imm_memtable()?;
+        // Without a WAL, memtables need to be flushed to SSTs for future recovery
+        if !self.inner.options.enable_wal {
+            if !self.inner.state.read().memtable.is_empty() {
+                self.inner
+                    .force_freeze_memtable(&self.inner.state_lock.lock())?;
+            }
+            while {
+                let snapshot = self.inner.state.read();
+                !snapshot.imm_memtables.is_empty()
+            } {
+                self.inner.force_flush_next_imm_memtable()?;
+            }
         }
-
-        self.inner.sync_dir()?;
-        Ok(())
+        self.inner.sync()
     }
 
     /// Start the storage engine by either loading an existing directory or creating a new one if the directory does
@@ -441,8 +478,12 @@ impl LsmStorageInner {
         Arc::clone(&self.state.read())
     }
 
+    /// Make every completed write durable. Frozen memtables' WALs were synced when they were
+    /// frozen, so only the current memtable's WAL needs it, plus the directory so every WAL's
+    /// file entry survives.
     pub fn sync(&self) -> Result<()> {
-        unimplemented!()
+        self.state.read().memtable.sync_wal()?;
+        self.sync_dir()
     }
 
     pub fn add_compaction_filter(&self, compaction_filter: CompactionFilter) {
@@ -531,17 +572,20 @@ impl LsmStorageInner {
         let mut guard = self.state.write();
         let mut snapshot = guard.as_ref().clone();
         let new_memtable_id = self.next_sst_id();
-        let old_memtable = std::mem::replace(
-            &mut snapshot.memtable,
-            Arc::new(MemTable::create(new_memtable_id)),
-        );
-        snapshot.imm_memtables.insert(0, old_memtable);
         if let Some(manifest) = self.manifest.as_ref() {
             manifest.add_record(
                 state_lock_observer,
                 ManifestRecord::NewMemtable(new_memtable_id),
             )?;
         }
+        let new_memtable = Arc::new(match self.options.enable_wal {
+            true => MemTable::create_with_wal(new_memtable_id, self.path_of_wal(new_memtable_id))?,
+            false => MemTable::create(new_memtable_id),
+        });
+        let old_memtable = std::mem::replace(&mut snapshot.memtable, new_memtable);
+        // The old memtable takes no more writes, and `sync` only reaches the current one.
+        old_memtable.sync_wal()?;
+        snapshot.imm_memtables.insert(0, old_memtable);
         *guard = Arc::new(snapshot);
         Ok(())
     }
@@ -554,6 +598,14 @@ impl LsmStorageInner {
             return Ok(());
         };
         let sst_id = oldest_memtable.id();
+        if oldest_memtable.is_empty() {
+            // An SST must have a block, so drop the memtable without an SST or a `Flush` record.
+            // Recovery drops it again, since its `NewMemtable` stays unretired.
+            let mut new_state = self.state.read().as_ref().clone();
+            new_state.imm_memtables.pop();
+            *self.state.write() = Arc::new(new_state);
+            return Ok(());
+        }
 
         let mut sst_builder = SsTableBuilder::new(self.options.block_size);
         oldest_memtable.flush(&mut sst_builder)?;

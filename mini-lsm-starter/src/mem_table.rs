@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#![allow(unused_variables)] // TODO(you): remove this lint after implementing this mod
+#![allow(dead_code)] // TODO(you): remove this lint after implementing this mod
+
 use std::ops::Bound;
 use std::path::Path;
 use std::sync::Arc;
@@ -41,23 +44,39 @@ pub struct MemTable {
 
 impl MemTable {
     /// Week 1 Day 1: create the plain in-memory memtable.
-    pub fn create(_id: usize) -> Self {
+    pub fn create(id: usize) -> Self {
         MemTable {
             map: Arc::new(SkipMap::new()),
             wal: None,
-            id: _id,
+            id,
             approximate_size: Arc::new(AtomicUsize::new(0)),
         }
     }
 
     /// Week 2 Day 6: create a memtable backed by a write-ahead log.
-    pub fn create_with_wal(_id: usize, _path: impl AsRef<Path>) -> Result<Self> {
-        unimplemented!()
+    pub fn create_with_wal(id: usize, path: impl AsRef<Path>) -> Result<Self> {
+        Ok(MemTable {
+            map: Arc::new(SkipMap::new()),
+            wal: Some(Wal::create(path)?),
+            id,
+            approximate_size: Arc::new(AtomicUsize::new(0)),
+        })
     }
 
     /// Week 2 Day 6: recover a memtable from its write-ahead log.
-    pub fn recover_from_wal(_id: usize, _path: impl AsRef<Path>) -> Result<Self> {
-        unimplemented!()
+    pub fn recover_from_wal(id: usize, path: impl AsRef<Path>) -> Result<Self> {
+        let map = SkipMap::new();
+        let wal = Wal::recover(path, &map)?;
+        let size = map
+            .iter()
+            .map(|entry| entry.key().len() + entry.value().len())
+            .sum();
+        Ok(MemTable {
+            map: Arc::new(map),
+            wal: Some(wal),
+            id,
+            approximate_size: Arc::new(AtomicUsize::new(size)),
+        })
     }
 
     pub fn for_testing_put_slice(&self, key: &[u8], value: &[u8]) -> Result<()> {
@@ -80,8 +99,8 @@ impl MemTable {
     }
 
     /// Week 1 Day 1: get a value by key.
-    pub fn get(&self, _key: &[u8]) -> Option<Bytes> {
-        let maybe_entry = self.map.get(_key);
+    pub fn get(&self, key: &[u8]) -> Option<Bytes> {
+        let maybe_entry = self.map.get(key);
         maybe_entry.map(|e| e.value().clone())
     }
 
@@ -90,19 +109,23 @@ impl MemTable {
     /// Week 1 Day 1: put the key-value pair into the in-memory map.
     /// Week 2 Day 6: also append the data to the write-ahead log.
     /// Week 3 Day 5: route the write through the batch WAL implementation.
-    pub fn put(&self, _key: &[u8], _value: &[u8]) -> Result<()> {
+    pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
+        // Log first, so a write that fails to log is never visible in the memtable.
+        if let Some(wal) = &self.wal {
+            wal.put(key, value)?;
+        }
         self.map
-            .insert(Bytes::copy_from_slice(_key), Bytes::copy_from_slice(_value));
+            .insert(Bytes::copy_from_slice(key), Bytes::copy_from_slice(value));
 
         // TODO: how to safely subtract off overwritten entry sizes?
-        let entry_size = _key.len() + _value.len();
+        let entry_size = key.len() + value.len();
         self.approximate_size
             .fetch_add(entry_size, Ordering::Relaxed);
         Ok(())
     }
 
     /// Week 3 Day 5: put a batch of key-value pairs.
-    pub fn put_batch(&self, _data: &[(KeySlice, &[u8])]) -> Result<()> {
+    pub fn put_batch(&self, data: &[(KeySlice, &[u8])]) -> Result<()> {
         unimplemented!()
     }
 

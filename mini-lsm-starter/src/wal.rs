@@ -12,15 +12,18 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+
 #![allow(unused_variables)] // TODO(you): remove this lint after implementing this mod
 #![allow(dead_code)] // TODO(you): remove this lint after implementing this mod
 
+use ::std::fs::OpenOptions;
 use anyhow::Result;
 use bytes::Bytes;
 use crossbeam_skiplist::SkipMap;
 use parking_lot::Mutex;
 use std::fs::File;
 use std::io::BufWriter;
+use std::io::{Cursor, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -32,27 +35,75 @@ pub struct Wal {
 
 impl Wal {
     /// Week 2 Day 6: create a new write-ahead log.
-    pub fn create(_path: impl AsRef<Path>) -> Result<Self> {
-        unimplemented!()
+    pub fn create(path: impl AsRef<Path>) -> Result<Self> {
+        let file = OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .open(path)?;
+        Ok(Wal {
+            file: Arc::new(Mutex::new(BufWriter::new(file))),
+        })
     }
 
     /// Week 2 Day 6: recover entries from a write-ahead log.
-    pub fn recover(_path: impl AsRef<Path>, _skiplist: &SkipMap<Bytes, Bytes>) -> Result<Self> {
-        unimplemented!()
+    pub fn recover(path: impl AsRef<Path>, skiplist: &SkipMap<Bytes, Bytes>) -> Result<Self> {
+        let mut wal_bytes: Vec<u8> = Vec::new();
+        // `NewMemtable` is appended before the WAL file is created, so a crash in between leaves
+        // a live memtable with no file. It never accepted writes, so recover it as empty.
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create(true)
+            .open(path)?;
+        file.read_to_end(&mut wal_bytes)?;
+
+        // Replay records until one fails to read.
+        let mut cursor = Cursor::new(wal_bytes.as_slice());
+        while let Ok((key, value)) = Self::parse_record(&mut cursor) {
+            skiplist.insert(key, value);
+        }
+
+        Ok(Self {
+            file: Arc::new(Mutex::new(BufWriter::new(file))),
+        })
     }
 
     /// Week 2 Day 6: append a key-value pair to the write-ahead log.
-    pub fn put(&self, _key: &[u8], _value: &[u8]) -> Result<()> {
-        unimplemented!()
+    pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
+        // Record layout: | key_len: u16 | key | value_len: u16 | value |, big-endian lengths.
+        let mut record = Vec::with_capacity(2 + key.len() + 2 + value.len());
+        record.extend_from_slice(&u16::try_from(key.len())?.to_be_bytes());
+        record.extend_from_slice(key);
+        record.extend_from_slice(&u16::try_from(value.len())?.to_be_bytes());
+        record.extend_from_slice(value);
+        // needs `sync` to be durable.
+        self.file.lock().write_all(&record)?;
+        Ok(())
     }
 
     /// Week 3 Day 5: append a batch of key-value pairs.
-    pub fn put_batch(&self, _data: &[(KeySlice, &[u8])]) -> Result<()> {
+    pub fn put_batch(&self, data: &[(KeySlice, &[u8])]) -> Result<()> {
         unimplemented!()
     }
 
     /// Week 2 Day 6: synchronize the write-ahead log to storage.
     pub fn sync(&self) -> Result<()> {
-        unimplemented!()
+        let mut file = self.file.lock();
+        file.flush()?; // BufWriter -> kernel
+        file.get_ref().sync_all()?; // kernel -> disk
+        Ok(())
+    }
+
+    /// Read one `| key_len (u16) | key | value_len (u16) | value |` record, with big-endian
+    /// lengths. Fails if the reader ends before the record is complete.
+    fn parse_record(reader: &mut impl Read) -> std::io::Result<(Bytes, Bytes)> {
+        let mut len = [0u8; 2];
+        reader.read_exact(&mut len)?;
+        let mut key = vec![0; u16::from_be_bytes(len) as usize];
+        reader.read_exact(&mut key)?;
+        reader.read_exact(&mut len)?;
+        let mut value = vec![0; u16::from_be_bytes(len) as usize];
+        reader.read_exact(&mut value)?;
+        Ok((key.into(), value.into()))
     }
 }
