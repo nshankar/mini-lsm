@@ -492,11 +492,11 @@ impl LsmStorageInner {
     }
 
     /// Get a key from the storage. In day 7, this can be further optimized by using a bloom filter.
-    pub fn get(&self, _key: &[u8]) -> Result<Option<Bytes>> {
+    pub fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         let snapshot = self.snapshot();
 
         for memtable in snapshot.memtables() {
-            let maybe_val = memtable.get(_key);
+            let maybe_val = memtable.get(key);
             if maybe_val.is_none() {
                 continue;
             }
@@ -505,45 +505,54 @@ impl LsmStorageInner {
 
         for table in snapshot.level_ssts(None) {
             let table = Arc::clone(table);
-            if _key < table.first_key().raw_ref() || _key > table.last_key().raw_ref() {
+            if key < table.first_key().raw_ref() || key > table.last_key().raw_ref() {
                 continue;
             }
             // Skip when there is a bloom filter that tells us we can skip
             if let Some(bloom) = &table.bloom
-                && !bloom.may_contain(farmhash::fingerprint32(_key))
+                && !bloom.may_contain(farmhash::fingerprint32(key))
             {
                 continue;
             }
-            let iter = SsTableIterator::create_and_seek_to_key(table, KeySlice::from_slice(_key))?;
-            if iter.is_valid() && iter.key().raw_ref() == _key {
+            let iter = SsTableIterator::create_and_seek_to_key(table, KeySlice::from_slice(key))?;
+            if iter.is_valid() && iter.key().raw_ref() == key {
                 return Ok(Some(Bytes::copy_from_slice(iter.value())).filter(|v| !v.is_empty()));
             }
         }
         Ok(None)
     }
 
-    /// Write a batch of data into the storage. Implement in week 2 day 7.
-    pub fn write_batch<T: AsRef<[u8]>>(&self, _batch: &[WriteBatchRecord<T>]) -> Result<()> {
-        unimplemented!()
-    }
+    pub fn write_batch<T: AsRef<[u8]>>(&self, batch: &[WriteBatchRecord<T>]) -> Result<()> {
+        for record in batch {
+            match record {
+                WriteBatchRecord::Put(key, value) => {
+                    // memtable.put only requires a shared reference so we only need a read lock
+                    self.state
+                        .read()
+                        .memtable
+                        .put(key.as_ref(), value.as_ref())?;
+                }
+                WriteBatchRecord::Del(key) => {
+                    self.state.read().memtable.put(key.as_ref(), &[])?;
+                }
+            }
 
-    /// Put a key-value pair into the storage by writing into the current memtable.
-    pub fn put(&self, _key: &[u8], _value: &[u8]) -> Result<()> {
-        // memtable.put only requires a shared reference so we only need a read lock
-        self.state.read().memtable.put(_key, _value)?;
-
-        if self.state.read().memtable.approximate_size() > self.options.target_sst_size {
-            let state_lock = self.state_lock.lock();
             if self.state.read().memtable.approximate_size() > self.options.target_sst_size {
-                self.force_freeze_memtable(&state_lock)?
+                let state_lock = self.state_lock.lock();
+                if self.state.read().memtable.approximate_size() > self.options.target_sst_size {
+                    self.force_freeze_memtable(&state_lock)?
+                }
             }
         }
         Ok(())
     }
 
-    /// Remove a key from the storage by writing an empty value.
-    pub fn delete(&self, _key: &[u8]) -> Result<()> {
-        self.put(_key, &[])
+    pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.write_batch(&[WriteBatchRecord::Put(key, value)])
+    }
+
+    pub fn delete(&self, key: &[u8]) -> Result<()> {
+        self.write_batch(&[WriteBatchRecord::Del(key)])
     }
 
     pub(crate) fn path_of_sst_static(path: impl AsRef<Path>, id: usize) -> PathBuf {

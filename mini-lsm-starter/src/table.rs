@@ -54,6 +54,8 @@ impl BlockMeta {
         #[allow(clippy::ptr_arg)] // remove this allow after you finish
         buf: &mut Vec<u8>,
     ) {
+        let start = buf.len();
+        buf.put_u32(block_meta.len() as u32);
         for meta in block_meta {
             buf.put_u32(meta.offset as u32);
             buf.put_u32(meta.first_key.len() as u32);
@@ -61,25 +63,65 @@ impl BlockMeta {
             buf.put_u32(meta.last_key.len() as u32);
             buf.put_slice(meta.last_key.raw_ref());
         }
+        let checksum = crc32fast::hash(&buf[start..]);
+        buf.put_u32(checksum);
     }
 
-    /// Decode block meta from a buffer.
-    pub fn decode_block_meta(mut buf: impl Buf) -> Vec<BlockMeta> {
+    /// Decode block meta from a buffer, verifying its checksum before parsing any entry.
+    pub fn decode_block_meta(buf: &[u8]) -> Result<Vec<BlockMeta>> {
+        const U32_SIZE: usize = std::mem::size_of::<u32>();
+        let Some(content_len) = buf.len().checked_sub(U32_SIZE) else {
+            bail!(
+                "block meta is {} bytes, too small to hold a checksum",
+                buf.len()
+            );
+        };
+        let (content, mut checksum_bytes) = buf.split_at(content_len);
+        let stored = checksum_bytes.get_u32();
+        let computed = crc32fast::hash(content);
+        if stored != computed {
+            bail!(
+                "block meta checksum mismatch (stored {stored:#010x}, computed {computed:#010x})"
+            );
+        }
+
+        let mut buf = content;
+        let read_u32 = |buf: &mut &[u8]| -> Result<usize> {
+            if buf.remaining() < U32_SIZE {
+                bail!("block meta truncated: expected a u32");
+            }
+            Ok(buf.get_u32() as usize)
+        };
+        let read_key = |buf: &mut &[u8]| -> Result<KeyBytes> {
+            let len = read_u32(buf)?;
+            if buf.remaining() < len {
+                bail!(
+                    "block meta truncated: key of {len} bytes, {} left",
+                    buf.remaining()
+                );
+            }
+            Ok(KeyBytes::from_bytes(buf.copy_to_bytes(len)))
+        };
+
+        let count = read_u32(&mut buf)?;
         let mut block_metas = Vec::new();
-        // TODO: input sanitization
-        while buf.has_remaining() {
-            let offset = buf.get_u32() as usize;
-            let first_key_len = buf.get_u32() as usize;
-            let first_key = KeyBytes::from_bytes(buf.copy_to_bytes(first_key_len));
-            let last_key_len = buf.get_u32() as usize;
-            let last_key = KeyBytes::from_bytes(buf.copy_to_bytes(last_key_len));
+        for _ in 0..count {
+            let offset = read_u32(&mut buf)?;
+            let first_key = read_key(&mut buf)?;
+            let last_key = read_key(&mut buf)?;
             block_metas.push(BlockMeta {
                 offset,
                 first_key,
                 last_key,
-            })
+            });
         }
-        block_metas
+        if buf.has_remaining() {
+            bail!(
+                "block meta has {} trailing bytes after {count} entries",
+                buf.remaining()
+            );
+        }
+        Ok(block_metas)
     }
 }
 
@@ -146,7 +188,7 @@ impl SsTable {
         const U32_SIZE: u64 = std::mem::size_of::<u32>() as u64;
 
         let size = file.size();
-        // Layout: [blocks][block meta][meta offset: u32][bloom][bloom offset: u32]
+        // Layout: [blocks][block meta + crc][meta offset: u32][bloom + crc][bloom offset: u32]
         if size < 2 * U32_SIZE {
             bail!("sst {id}: file is {size} bytes, too small to hold the meta and bloom offsets");
         }
@@ -174,7 +216,7 @@ impl SsTable {
         let block_meta = BlockMeta::decode_block_meta(
             file.read(block_meta_offset, meta_end - block_meta_offset)?
                 .as_slice(),
-        );
+        )?;
         let block_meta_offset = block_meta_offset as usize;
 
         let (Some(first), Some(last)) = (block_meta.first(), block_meta.last()) else {
@@ -224,8 +266,24 @@ impl SsTable {
             None => self.block_meta_offset as u64,
         };
 
-        let raw_bytes = &self.file.read(block_start, block_end - block_start)?;
-        Ok(Arc::new(Block::decode(raw_bytes)))
+        let raw_bytes = self.file.read(block_start, block_end - block_start)?;
+        let Some(content_len) = raw_bytes.len().checked_sub(std::mem::size_of::<u32>()) else {
+            bail!(
+                "sst {}: block {block_idx} is {} bytes, too small to hold a checksum",
+                self.id,
+                raw_bytes.len()
+            );
+        };
+        let (content, mut checksum_bytes) = raw_bytes.split_at(content_len);
+        let stored = checksum_bytes.get_u32();
+        let computed = crc32fast::hash(content);
+        if stored != computed {
+            bail!(
+                "sst {}: block {block_idx} checksum mismatch (stored {stored:#010x}, computed {computed:#010x})",
+                self.id
+            );
+        }
+        Ok(Arc::new(Block::decode(content)))
     }
 
     /// Read a block from disk, with block cache. (Day 4)

@@ -14,8 +14,8 @@
 
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use anyhow::Result;
-use bytes::{BufMut, Bytes, BytesMut};
+use anyhow::{Result, bail};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 /// Implements a bloom filter
 pub struct Bloom {
@@ -61,8 +61,24 @@ impl<T: AsMut<[u8]>> BitSliceMut for T {
 impl Bloom {
     /// Decode a bloom filter
     pub fn decode(buf: &[u8]) -> Result<Self> {
-        let filter = &buf[..buf.len() - 1];
-        let k = buf[buf.len() - 1];
+        // Layout: [filter][k: u8][crc32 of filter and k: u32]
+        let Some(content_len) = buf.len().checked_sub(std::mem::size_of::<u32>()) else {
+            bail!(
+                "bloom filter is {} bytes, too small to hold a checksum",
+                buf.len()
+            );
+        };
+        let (content, mut checksum_bytes) = buf.split_at(content_len);
+        let stored = checksum_bytes.get_u32();
+        let computed = crc32fast::hash(content);
+        if stored != computed {
+            bail!(
+                "bloom filter checksum mismatch (stored {stored:#010x}, computed {computed:#010x})"
+            );
+        }
+        let Some((&k, filter)) = content.split_last() else {
+            bail!("bloom filter is missing its hash-count byte");
+        };
         Ok(Self {
             filter: filter.to_vec().into(),
             k,
@@ -71,8 +87,12 @@ impl Bloom {
 
     /// Encode a bloom filter
     pub fn encode(&self, buf: &mut Vec<u8>) {
+        // Checksum only the bytes added for this filter, since `buf` may hold earlier sections.
+        let start = buf.len();
         buf.extend(&self.filter);
         buf.put_u8(self.k);
+        let checksum = crc32fast::hash(&buf[start..]);
+        buf.put_u32(checksum);
     }
 
     /// Get bloom filter bits per key from entries count and FPR

@@ -87,15 +87,17 @@ impl SsTableBuilder {
             first_key: std::mem::take(&mut self.first_key).into_key_bytes(),
             last_key: std::mem::take(&mut self.last_key).into_key_bytes(),
         });
-        self.data.extend_from_slice(&old.build().encode());
+        let encoded = old.build().encode();
+        self.data.extend_from_slice(&encoded);
+        self.data.put_u32(crc32fast::hash(&encoded));
     }
 
     /// Get the estimated size of the SSTable.
     ///
     /// Since the data blocks contain much more data than meta blocks, just return the size of data
-    /// blocks here.
+    /// blocks here. Block checksums are not counted, so the size reflects block content only.
     pub fn estimated_size(&self) -> usize {
-        self.data.len()
+        self.data.len() - self.meta.len() * std::mem::size_of::<u32>()
     }
 
     /// Builds the SSTable and writes it to the given path. Use the `FileObject` structure to manipulate the disk objects.

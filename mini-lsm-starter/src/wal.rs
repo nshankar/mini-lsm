@@ -70,12 +70,13 @@ impl Wal {
 
     /// Week 2 Day 6: append a key-value pair to the write-ahead log.
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
-        // Record layout: | key_len: u16 | key | value_len: u16 | value |, big-endian lengths.
-        let mut record = Vec::with_capacity(2 + key.len() + 2 + value.len());
+        // Record layout: | key_len: u16 | key | value_len: u16 | value | checksum: u32 |, big-endian.
+        let mut record = Vec::with_capacity(2 + key.len() + 2 + value.len() + 4);
         record.extend_from_slice(&u16::try_from(key.len())?.to_be_bytes());
         record.extend_from_slice(key);
         record.extend_from_slice(&u16::try_from(value.len())?.to_be_bytes());
         record.extend_from_slice(value);
+        record.extend_from_slice(&crc32fast::hash(&record).to_be_bytes());
         // needs `sync` to be durable.
         self.file.lock().write_all(&record)?;
         Ok(())
@@ -94,16 +95,37 @@ impl Wal {
         Ok(())
     }
 
-    /// Read one `| key_len (u16) | key | value_len (u16) | value |` record, with big-endian
-    /// lengths. Fails if the reader ends before the record is complete.
+    /// Read one `| key_len (u16) | key | value_len (u16) | value | checksum (u32) |` record, with
+    /// big-endian integers. Fails if the reader ends before the record is complete or if the
+    /// checksum does not match the bytes before it.
     fn parse_record(reader: &mut impl Read) -> std::io::Result<(Bytes, Bytes)> {
+        let mut hasher = crc32fast::Hasher::new();
+
         let mut len = [0u8; 2];
         reader.read_exact(&mut len)?;
+        hasher.update(&len);
         let mut key = vec![0; u16::from_be_bytes(len) as usize];
         reader.read_exact(&mut key)?;
+        hasher.update(&key);
+
         reader.read_exact(&mut len)?;
+        hasher.update(&len);
         let mut value = vec![0; u16::from_be_bytes(len) as usize];
         reader.read_exact(&mut value)?;
+        hasher.update(&value);
+
+        let mut stored = [0u8; 4];
+        reader.read_exact(&mut stored)?;
+        let stored = u32::from_be_bytes(stored);
+        let computed = hasher.finalize();
+        if stored != computed {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "wal record checksum mismatch (stored {stored:#010x}, computed {computed:#010x})"
+                ),
+            ));
+        }
         Ok((key.into(), value.into()))
     }
 }

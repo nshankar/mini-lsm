@@ -11,6 +11,7 @@ arc-swap = "1"
 bytes = "1"
 crossbeam-epoch = "0.9"
 crossbeam-skiplist = "0.1"
+crc32fast = "1"
 parking_lot = "0.12"
 ouroboros = "0.18"
 moka = { version = "0.12", features = ["sync"] }
