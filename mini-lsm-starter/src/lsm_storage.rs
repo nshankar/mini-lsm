@@ -35,7 +35,7 @@ use crate::iterators::StorageIterator;
 use crate::iterators::concat_iterator::SstConcatIterator;
 use crate::iterators::merge_iterator::MergeIterator;
 use crate::iterators::two_merge_iterator::TwoMergeIterator;
-use crate::key::KeySlice;
+use crate::key::{KeySlice, TS_RANGE_BEGIN};
 use crate::lsm_iterator::{FusedIterator, LsmIterator};
 use crate::manifest::Manifest;
 use crate::mem_table::{MemTable, MemTableIterator};
@@ -353,7 +353,7 @@ impl MiniLsm {
                 self.inner.force_flush_next_imm_memtable()?;
             }
         }
-        self.inner.sync()
+        self.sync()
     }
 
     /// Start the storage engine by either loading an existing directory or creating a new one if the directory does
@@ -505,7 +505,7 @@ impl LsmStorageInner {
 
         for table in snapshot.level_ssts(None) {
             let table = Arc::clone(table);
-            if key < table.first_key().raw_ref() || key > table.last_key().raw_ref() {
+            if key < table.first_key().key_ref() || key > table.last_key().key_ref() {
                 continue;
             }
             // Skip when there is a bloom filter that tells us we can skip
@@ -515,7 +515,7 @@ impl LsmStorageInner {
                 continue;
             }
             let iter = SsTableIterator::create_and_seek_to_key(table, KeySlice::from_slice(key))?;
-            if iter.is_valid() && iter.key().raw_ref() == key {
+            if iter.is_valid() && iter.key().key_ref() == key {
                 return Ok(Some(Bytes::copy_from_slice(iter.value())).filter(|v| !v.is_empty()));
             }
         }
@@ -663,7 +663,7 @@ impl LsmStorageInner {
         let merged_memtable_iter = Self::scan_memtables(&snapshot, _lower, _upper);
 
         let seek_key = match _lower {
-            Included(x) | Excluded(x) => KeySlice::from_slice(x),
+            Included(x) | Excluded(x) => KeySlice::from_slice_with_ts(x, TS_RANGE_BEGIN),
             Unbounded => KeySlice::from_slice(&[]),
         };
 

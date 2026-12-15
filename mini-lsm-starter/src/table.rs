@@ -58,10 +58,12 @@ impl BlockMeta {
         buf.put_u32(block_meta.len() as u32);
         for meta in block_meta {
             buf.put_u32(meta.offset as u32);
-            buf.put_u32(meta.first_key.len() as u32);
-            buf.put_slice(meta.first_key.raw_ref());
-            buf.put_u32(meta.last_key.len() as u32);
-            buf.put_slice(meta.last_key.raw_ref());
+            buf.put_u32(meta.first_key.key_len() as u32);
+            buf.put_slice(meta.first_key.key_ref());
+            buf.put_u64(meta.first_key.ts());
+            buf.put_u32(meta.last_key.key_len() as u32);
+            buf.put_slice(meta.last_key.key_ref());
+            buf.put_u64(meta.last_key.ts());
         }
         let checksum = crc32fast::hash(&buf[start..]);
         buf.put_u32(checksum);
@@ -93,14 +95,17 @@ impl BlockMeta {
             Ok(buf.get_u32() as usize)
         };
         let read_key = |buf: &mut &[u8]| -> Result<KeyBytes> {
+            const U64_SIZE: usize = std::mem::size_of::<u64>();
             let len = read_u32(buf)?;
-            if buf.remaining() < len {
+            if buf.remaining() < len + U64_SIZE {
                 bail!(
-                    "block meta truncated: key of {len} bytes, {} left",
+                    "block meta truncated: key of {len} bytes plus timestamp, {} left",
                     buf.remaining()
                 );
             }
-            Ok(KeyBytes::from_bytes(buf.copy_to_bytes(len)))
+            let key = buf.copy_to_bytes(len);
+            let ts = buf.get_u64();
+            Ok(KeyBytes::from_bytes_with_ts(key, ts))
         };
 
         let count = read_u32(&mut buf)?;
@@ -319,13 +324,13 @@ impl SsTable {
 
     pub fn range_overlap(&self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
         let ends_after_lower = match lower {
-            Bound::Included(l) => self.last_key.raw_ref() >= l,
-            Bound::Excluded(l) => self.last_key.raw_ref() > l,
+            Bound::Included(l) => self.last_key.key_ref() >= l,
+            Bound::Excluded(l) => self.last_key.key_ref() > l,
             Bound::Unbounded => true,
         };
         let starts_before_upper = match upper {
-            Bound::Included(u) => self.first_key.raw_ref() <= u,
-            Bound::Excluded(u) => self.first_key.raw_ref() < u,
+            Bound::Included(u) => self.first_key.key_ref() <= u,
+            Bound::Excluded(u) => self.first_key.key_ref() < u,
             Bound::Unbounded => true,
         };
         ends_after_lower && starts_before_upper

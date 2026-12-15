@@ -60,8 +60,8 @@ impl StorageIterator for LsmIterator {
 
     fn is_valid(&self) -> bool {
         match &self.end_bound {
-            Bound::Included(x) => self.inner.is_valid() && self.inner.key().raw_ref() <= x,
-            Bound::Excluded(x) => self.inner.is_valid() && self.inner.key().raw_ref() < x,
+            Bound::Included(x) => self.inner.is_valid() && self.inner.key().key_ref() <= x,
+            Bound::Excluded(x) => self.inner.is_valid() && self.inner.key().key_ref() < x,
             Bound::Unbounded => self.inner.is_valid(),
         }
     }

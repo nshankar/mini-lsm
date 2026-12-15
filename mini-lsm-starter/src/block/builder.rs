@@ -52,7 +52,7 @@ impl BlockBuilder {
         if self.is_empty() {
             self.first_key = key.to_key_vec();
         } else {
-            if self.data.len() + key.len() + value.len() + 3 * std::mem::size_of::<u16>()
+            if self.data.len() + key.raw_len() + value.len() + 3 * std::mem::size_of::<u16>()
                 > self.block_size
             {
                 // adding this key, value pair would exceed the block_size
@@ -67,11 +67,12 @@ impl BlockBuilder {
         let key_overlap_len = if self.offsets.len() == 1 {
             0
         } else {
-            common_prefix_len(self.first_key.raw_ref(), key.raw_ref())
+            common_prefix_len(self.first_key.key_ref(), key.key_ref())
         };
         self.data.put_u16(key_overlap_len as u16);
-        self.data.put_u16((key.len() - key_overlap_len) as u16);
-        self.data.put_slice(&key.raw_ref()[key_overlap_len..]);
+        self.data.put_u16((key.key_len() - key_overlap_len) as u16);
+        self.data.put_slice(&key.key_ref()[key_overlap_len..]);
+        self.data.put_u64(key.ts());
         self.data.put_u16(value.len() as u16);
         self.data.put_slice(value);
 

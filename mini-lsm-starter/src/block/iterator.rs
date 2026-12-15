@@ -85,8 +85,9 @@ impl BlockIterator {
         };
         let offset = offset as usize;
         const U16_SIZE: usize = std::mem::size_of::<u16>();
+        const U64_SIZE: usize = std::mem::size_of::<u64>();
 
-        // Entry layout: overlap (u16) | rest_len (u16) | rest | value_len (u16) | value
+        // Entry layout: overlap (u16) | rest_len (u16) | rest | timestamp (u64) | value_len (u16) | value
         let overlap_end = offset + U16_SIZE;
         let rest_start = overlap_end + U16_SIZE;
         let overlap =
@@ -97,13 +98,15 @@ impl BlockIterator {
         let rest_end = rest_start + rest_len;
 
         let mut key_bytes = Vec::with_capacity(overlap + rest_len);
-        key_bytes.extend_from_slice(&self.first_key.raw_ref()[..overlap]);
+        key_bytes.extend_from_slice(&self.first_key.key_ref()[..overlap]);
         key_bytes.extend_from_slice(&self.block.data[rest_start..rest_end]);
-        let key = KeyVec::from_vec(key_bytes);
+        let ts_end = rest_end + U64_SIZE;
+        let ts = u64::from_be_bytes(self.block.data[rest_end..ts_end].try_into().unwrap());
+        let key = KeyVec::from_vec_with_ts(key_bytes, ts);
 
-        let value_start = rest_end + U16_SIZE;
+        let value_start = ts_end + U16_SIZE;
         let value_len =
-            u16::from_be_bytes(self.block.data[rest_end..value_start].try_into().unwrap()) as usize;
+            u16::from_be_bytes(self.block.data[ts_end..value_start].try_into().unwrap()) as usize;
         let value_range = (value_start, value_start + value_len);
 
         (self.idx, self.key, self.value_range) = (idx, key, value_range);

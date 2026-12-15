@@ -77,7 +77,7 @@ impl SsTableBuilder {
         self.last_key = key.to_key_vec();
         self.bloom_inputs
             .key_hashes
-            .push(fingerprint32(key.raw_ref()));
+            .push(fingerprint32(key.key_ref()));
     }
 
     fn write_block_to_data(&mut self) {
