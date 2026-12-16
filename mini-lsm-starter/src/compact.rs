@@ -194,16 +194,12 @@ impl LsmStorageInner {
             }
         }
     }
-            }
-        }
-    }
 
     fn compact_upper_into_lower(
         &self,
         upper_level: Option<usize>,
         upper_level_sst_ids: &[usize],
         lower_level_sst_ids: &[usize],
-        del_tombstones: bool,
     ) -> Result<Vec<Arc<SsTable>>> {
         let snapshot = self.snapshot();
         let lower = SstConcatIterator::create_and_seek_to_first(ssts_by_id(
@@ -219,11 +215,11 @@ impl LsmStorageInner {
                     .map(|table| Ok(Box::new(SsTableIterator::create_and_seek_to_first(table)?)))
                     .collect::<Result<Vec<_>>>()?;
                 let upper = MergeIterator::create(iters);
-                self.compact_from_iter(TwoMergeIterator::create(upper, lower)?, del_tombstones)
+                self.compact_from_iter(TwoMergeIterator::create(upper, lower)?)
             }
             Some(_) => {
                 let upper = SstConcatIterator::create_and_seek_to_first(upper_tables)?;
-                self.compact_from_iter(TwoMergeIterator::create(upper, lower)?, del_tombstones)
+                self.compact_from_iter(TwoMergeIterator::create(upper, lower)?)
             }
         }
     }
@@ -231,7 +227,6 @@ impl LsmStorageInner {
     fn compact_from_iter(
         &self,
         mut iter: impl 'static + for<'a> StorageIterator<KeyType<'a> = KeySlice<'a>>,
-        del_tombstones: bool,
     ) -> Result<Vec<Arc<SsTable>>> {
         let new_builder = || SsTableBuilder::new(self.options.block_size);
         let finish = |builder: SsTableBuilder| -> Result<Arc<SsTable>> {
@@ -246,16 +241,21 @@ impl LsmStorageInner {
         let mut output = Vec::new();
         let mut builder = new_builder();
         let mut has_entries = false;
+        // User key of the last entry added; every version of one user key goes into one SST.
+        let mut last_user_key = Vec::new();
         while iter.is_valid() {
-            // Tombstones can only be dropped when no older version of the key can survive
-            // outside the compaction inputs.
-            if !(del_tombstones && iter.value().is_empty()) {
-                if has_entries && builder.estimated_size() >= self.options.target_sst_size {
-                    output.push(finish(std::mem::replace(&mut builder, new_builder()))?);
-                }
-                builder.add(iter.key(), iter.value());
-                has_entries = true;
+            // Every version is kept, tombstones included, until a watermark says which versions
+            // no snapshot can read (Day 4).
+            if has_entries
+                && builder.estimated_size() >= self.options.target_sst_size
+                && iter.key().key_ref() != last_user_key.as_slice()
+            {
+                output.push(finish(std::mem::replace(&mut builder, new_builder()))?);
             }
+            builder.add(iter.key(), iter.value());
+            has_entries = true;
+            last_user_key.clear();
+            last_user_key.extend_from_slice(iter.key().key_ref());
             iter.next()?;
         }
         if has_entries {
