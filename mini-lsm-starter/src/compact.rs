@@ -157,13 +157,11 @@ fn ssts_by_id(snapshot: &LsmStorageState, ids: &[usize]) -> Result<Vec<Arc<SsTab
 
 impl LsmStorageInner {
     fn compact(&self, task: &CompactionTask) -> Result<Vec<Arc<SsTable>>> {
-        let del_tombstones = task.compact_to_bottom_level();
         match task {
             CompactionTask::Leveled(task) => self.compact_upper_into_lower(
                 task.upper_level,
                 &task.upper_level_sst_ids,
                 &task.lower_level_sst_ids,
-                del_tombstones,
             ),
             CompactionTask::Tiered(task) => {
                 let snapshot = self.snapshot();
@@ -176,13 +174,12 @@ impl LsmStorageInner {
                         )?))
                     })
                     .collect::<Result<Vec<_>>>()?;
-                self.compact_from_iter(MergeIterator::create(iters), del_tombstones)
+                self.compact_from_iter(MergeIterator::create(iters))
             }
             CompactionTask::Simple(task) => self.compact_upper_into_lower(
                 task.upper_level,
                 &task.upper_level_sst_ids,
                 &task.lower_level_sst_ids,
-                del_tombstones,
             ),
             CompactionTask::ForceFullCompaction {
                 l0_sstables,
@@ -193,7 +190,10 @@ impl LsmStorageInner {
                     .into_iter()
                     .map(|table| Ok(Box::new(SsTableIterator::create_and_seek_to_first(table)?)))
                     .collect::<Result<Vec<_>>>()?;
-                self.compact_from_iter(MergeIterator::create(iters), del_tombstones)
+                self.compact_from_iter(MergeIterator::create(iters))
+            }
+        }
+    }
             }
         }
     }

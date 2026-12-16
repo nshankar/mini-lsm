@@ -34,7 +34,8 @@ pub struct Manifest {
 
 #[derive(Serialize, Deserialize)]
 pub enum ManifestRecord {
-    Flush(usize),
+    /// SST id, and the largest commit timestamp among the versions it holds.
+    Flush(usize, u64),
     NewMemtable(usize),
     Compaction(CompactionTask, Vec<usize>),
 }

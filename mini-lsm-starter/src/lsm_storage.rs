@@ -35,7 +35,7 @@ use crate::iterators::StorageIterator;
 use crate::iterators::concat_iterator::SstConcatIterator;
 use crate::iterators::merge_iterator::MergeIterator;
 use crate::iterators::two_merge_iterator::TwoMergeIterator;
-use crate::key::{KeySlice, TS_RANGE_BEGIN};
+use crate::key::{KeySlice, TS_RANGE_BEGIN, TS_RANGE_END};
 use crate::lsm_iterator::{FusedIterator, LsmIterator};
 use crate::manifest::Manifest;
 use crate::mem_table::{MemTable, MemTableIterator};
@@ -72,13 +72,26 @@ impl LsmStorageState {
         records
             .iter()
             .flat_map(|record| match record {
-                ManifestRecord::Flush(id) | ManifestRecord::NewMemtable(id) => {
+                ManifestRecord::Flush(id, _) | ManifestRecord::NewMemtable(id) => {
                     std::slice::from_ref(id)
                 }
                 ManifestRecord::Compaction(_, output) => output.as_slice(),
             })
             .max()
             .map_or(1, |max_id| max_id + 1)
+    }
+
+    /// The largest commit timestamp of any flushed SST, live or since compacted away. Compaction
+    /// only copies versions, so `Flush` records bound every timestamp that reached an SST.
+    fn recover_max_ts(records: &[ManifestRecord]) -> u64 {
+        records
+            .iter()
+            .filter_map(|record| match record {
+                ManifestRecord::Flush(_, max_ts) => Some(*max_ts),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
     }
 
     /// Replay manifest records in order, recording only IDs: `l0_sstables` and `levels` list live
@@ -92,7 +105,7 @@ impl LsmStorageState {
     ) {
         for record in records {
             match record {
-                ManifestRecord::Flush(id) => {
+                ManifestRecord::Flush(id, _) => {
                     self.imm_memtables.retain(|memtable| memtable.id() != id);
                     self.add_flushed_sst(id, controller.flush_to_l0());
                 }
@@ -126,16 +139,17 @@ impl LsmStorageState {
     }
 
     /// Build the state of the database at `path` (which must exist) by replaying its manifest, or
-    /// start a fresh database if there is no manifest. Returns the state, the next unused ID, and
-    /// the manifest handle for future appends.
+    /// start a fresh database if there is no manifest. Returns the state, the next unused ID, the
+    /// largest commit timestamp already stored, and the manifest handle for future appends.
     fn open_or_recover(
         path: &Path,
         options: &LsmStorageOptions,
         controller: &CompactionController,
         block_cache: &Arc<BlockCache>,
-    ) -> Result<(Self, AtomicUsize, Manifest)> {
+    ) -> Result<(Self, AtomicUsize, u64, Manifest)> {
         let (manifest, records) = Manifest::create_or_recover(path)?;
         let next_id = Self::recover_next_id(&records);
+        let flushed_max_ts = Self::recover_max_ts(&records);
         manifest.add_record_when_init(ManifestRecord::NewMemtable(next_id))?;
         let memtable = Arc::new(match options.enable_wal {
             true => MemTable::create_with_wal(
@@ -176,6 +190,12 @@ impl LsmStorageState {
         }
         // Empty memtables are dropped
         state.imm_memtables.retain(|memtable| !memtable.is_empty());
+        // WAL-recovered memtables were never flushed, so no `Flush` record covers their versions.
+        let max_ts = state
+            .imm_memtables
+            .iter()
+            .map(|memtable| memtable.max_ts())
+            .fold(flushed_max_ts, u64::max);
         if matches!(controller, CompactionController::Leveled(_)) {
             for (_, ids) in &mut state.levels {
                 ids.sort_by(|a, b| {
@@ -186,7 +206,7 @@ impl LsmStorageState {
             }
         }
 
-        Ok((state, AtomicUsize::new(next_id + 1), manifest))
+        Ok((state, AtomicUsize::new(next_id + 1), max_ts, manifest))
     }
 
     fn add_flushed_sst(&mut self, id: usize, flush_to_l0: bool) {
@@ -455,7 +475,7 @@ impl LsmStorageInner {
 
         let path = path.as_ref();
         std::fs::create_dir_all(path)?;
-        let (state, next_sst_id, manifest) =
+        let (state, next_sst_id, max_ts, manifest) =
             LsmStorageState::open_or_recover(path, &options, &compaction_controller, &block_cache)?;
         let storage = Self {
             state: Arc::new(RwLock::new(Arc::new(state))),
@@ -466,7 +486,7 @@ impl LsmStorageInner {
             compaction_controller,
             manifest: Some(manifest),
             options: options.into(),
-            mvcc: None,
+            mvcc: Some(LsmMvccInner::new(max_ts)),
             compaction_filters: Arc::new(Mutex::new(Vec::new())),
         };
 
@@ -495,12 +515,17 @@ impl LsmStorageInner {
     pub fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         let snapshot = self.snapshot();
 
+        // Newer memtables hold newer versions, so the first memtable with any version of `key`
+        // holds its newest one: the first entry in `[key@MAX, key@0]`.
         for memtable in snapshot.memtables() {
-            let maybe_val = memtable.get(key);
-            if maybe_val.is_none() {
+            let iter = memtable.scan(
+                Included(KeySlice::from_slice_with_ts(key, TS_RANGE_BEGIN)),
+                Included(KeySlice::from_slice_with_ts(key, TS_RANGE_END)),
+            );
+            if !iter.is_valid() {
                 continue;
             }
-            return Ok(maybe_val.filter(|v| !v.is_empty()));
+            return Ok(Some(Bytes::copy_from_slice(iter.value())).filter(|v| !v.is_empty()));
         }
 
         for table in snapshot.level_ssts(None) {
@@ -514,7 +539,10 @@ impl LsmStorageInner {
             {
                 continue;
             }
-            let iter = SsTableIterator::create_and_seek_to_key(table, KeySlice::from_slice(key))?;
+            let iter = SsTableIterator::create_and_seek_to_key(
+                table,
+                KeySlice::from_slice_with_ts(key, TS_RANGE_BEGIN),
+            )?;
             if iter.is_valid() && iter.key().key_ref() == key {
                 return Ok(Some(Bytes::copy_from_slice(iter.value())).filter(|v| !v.is_empty()));
             }
@@ -523,17 +551,35 @@ impl LsmStorageInner {
     }
 
     pub fn write_batch<T: AsRef<[u8]>>(&self, batch: &[WriteBatchRecord<T>]) -> Result<()> {
+        let _write_guard = self.mvcc().write_lock.lock();
+        let ts = self.mvcc().latest_commit_ts() + 1;
+        let result = self.write_batch_at_ts(batch, ts);
+        // Publish even if the batch failed partway: records already written at `ts` stay, so `ts`
+        // must never be handed to a later batch. Day 5 makes batches all-or-nothing.
+        self.mvcc().update_commit_ts(ts);
+        result
+    }
+
+    /// Write every record of `batch` at `ts`. The caller holds the MVCC write lock.
+    fn write_batch_at_ts<T: AsRef<[u8]>>(
+        &self,
+        batch: &[WriteBatchRecord<T>],
+        ts: u64,
+    ) -> Result<()> {
         for record in batch {
             match record {
                 WriteBatchRecord::Put(key, value) => {
                     // memtable.put only requires a shared reference so we only need a read lock
+                    self.state.read().memtable.put(
+                        KeySlice::from_slice_with_ts(key.as_ref(), ts),
+                        value.as_ref(),
+                    )?;
+                }
+                WriteBatchRecord::Del(key) => {
                     self.state
                         .read()
                         .memtable
-                        .put(key.as_ref(), value.as_ref())?;
-                }
-                WriteBatchRecord::Del(key) => {
-                    self.state.read().memtable.put(key.as_ref(), &[])?;
+                        .put(KeySlice::from_slice_with_ts(key.as_ref(), ts), &[])?;
                 }
             }
 
@@ -616,6 +662,7 @@ impl LsmStorageInner {
             return Ok(());
         }
 
+        let max_ts = oldest_memtable.max_ts();
         let mut sst_builder = SsTableBuilder::new(self.options.block_size);
         oldest_memtable.flush(&mut sst_builder)?;
         let sst = sst_builder.build(
@@ -630,7 +677,7 @@ impl LsmStorageInner {
         new_state.sstables.insert(sst_id, Arc::new(sst));
         new_state.add_flushed_sst(sst_id, self.compaction_controller.flush_to_l0());
         if let Some(manifest) = self.manifest.as_ref() {
-            manifest.add_record(&state_guard, ManifestRecord::Flush(sst_id))?;
+            manifest.add_record(&state_guard, ManifestRecord::Flush(sst_id, max_ts))?;
         }
         *self.state.write() = Arc::new(new_state);
         Ok(())
@@ -646,6 +693,18 @@ impl LsmStorageInner {
         lower: Bound<&[u8]>,
         upper: Bound<&[u8]>,
     ) -> MergeIterator<MemTableIterator> {
+        // Each bound keeps its kind; the timestamp sentinel picks which end of the user key's
+        // versions it sits on (versions sort newest first, so `@MAX` precedes and `@0` follows them).
+        let lower = match lower {
+            Included(k) => Included(KeySlice::from_slice_with_ts(k, TS_RANGE_BEGIN)),
+            Excluded(k) => Excluded(KeySlice::from_slice_with_ts(k, TS_RANGE_END)),
+            Unbounded => Unbounded,
+        };
+        let upper = match upper {
+            Included(k) => Included(KeySlice::from_slice_with_ts(k, TS_RANGE_END)),
+            Excluded(k) => Excluded(KeySlice::from_slice_with_ts(k, TS_RANGE_BEGIN)),
+            Unbounded => Unbounded,
+        };
         let iters = snapshot
             .memtables()
             .map(|memtable| Box::new(memtable.scan(lower, upper)))

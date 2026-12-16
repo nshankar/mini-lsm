@@ -27,7 +27,7 @@ use std::io::{Cursor, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::key::KeySlice;
+use crate::key::{KeyBytes, KeySlice};
 
 pub struct Wal {
     file: Arc<Mutex<BufWriter<File>>>,
@@ -46,7 +46,7 @@ impl Wal {
     }
 
     /// Week 2 Day 6: recover entries from a write-ahead log.
-    pub fn recover(path: impl AsRef<Path>, skiplist: &SkipMap<Bytes, Bytes>) -> Result<Self> {
+    pub fn recover(path: impl AsRef<Path>, skiplist: &SkipMap<KeyBytes, Bytes>) -> Result<Self> {
         let mut wal_bytes: Vec<u8> = Vec::new();
         // `NewMemtable` is appended before the WAL file is created, so a crash in between leaves
         // a live memtable with no file. It never accepted writes, so recover it as empty.
@@ -69,11 +69,13 @@ impl Wal {
     }
 
     /// Week 2 Day 6: append a key-value pair to the write-ahead log.
-    pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
-        // Record layout: | key_len: u16 | key | value_len: u16 | value | checksum: u32 |, big-endian.
-        let mut record = Vec::with_capacity(2 + key.len() + 2 + value.len() + 4);
-        record.extend_from_slice(&u16::try_from(key.len())?.to_be_bytes());
-        record.extend_from_slice(key);
+    pub fn put(&self, key: KeySlice, value: &[u8]) -> Result<()> {
+        // Record layout: | key_len: u16 | key | ts: u64 | value_len: u16 | value | checksum: u32 |,
+        // big-endian. `key_len` excludes the timestamp.
+        let mut record = Vec::with_capacity(2 + key.raw_len() + 2 + value.len() + 4);
+        record.extend_from_slice(&u16::try_from(key.key_len())?.to_be_bytes());
+        record.extend_from_slice(key.key_ref());
+        record.extend_from_slice(&key.ts().to_be_bytes());
         record.extend_from_slice(&u16::try_from(value.len())?.to_be_bytes());
         record.extend_from_slice(value);
         record.extend_from_slice(&crc32fast::hash(&record).to_be_bytes());
@@ -95,10 +97,10 @@ impl Wal {
         Ok(())
     }
 
-    /// Read one `| key_len (u16) | key | value_len (u16) | value | checksum (u32) |` record, with
-    /// big-endian integers. Fails if the reader ends before the record is complete or if the
+    /// Read one `| key_len (u16) | key | ts (u64) | value_len (u16) | value | checksum (u32) |`
+    /// record, with big-endian integers. Fails if the reader ends before the record is complete or if the
     /// checksum does not match the bytes before it.
-    fn parse_record(reader: &mut impl Read) -> std::io::Result<(Bytes, Bytes)> {
+    fn parse_record(reader: &mut impl Read) -> std::io::Result<(KeyBytes, Bytes)> {
         let mut hasher = crc32fast::Hasher::new();
 
         let mut len = [0u8; 2];
@@ -107,6 +109,10 @@ impl Wal {
         let mut key = vec![0; u16::from_be_bytes(len) as usize];
         reader.read_exact(&mut key)?;
         hasher.update(&key);
+
+        let mut ts = [0u8; 8];
+        reader.read_exact(&mut ts)?;
+        hasher.update(&ts);
 
         reader.read_exact(&mut len)?;
         hasher.update(&len);
@@ -126,6 +132,9 @@ impl Wal {
                 ),
             ));
         }
-        Ok((key.into(), value.into()))
+        Ok((
+            KeyBytes::from_bytes_with_ts(key.into(), u64::from_be_bytes(ts)),
+            value.into(),
+        ))
     }
 }

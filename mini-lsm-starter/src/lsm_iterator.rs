@@ -34,6 +34,8 @@ type LsmIteratorInner = TwoMergeIterator<
 pub struct LsmIterator {
     inner: LsmIteratorInner,
     end_bound: Bound<Bytes>,
+    /// User key of the last key decided on, whether returned or hidden by a tombstone.
+    prev_key: Vec<u8>,
 }
 
 impl LsmIterator {
@@ -41,15 +43,31 @@ impl LsmIterator {
         let mut iter = Self {
             inner: iter,
             end_bound,
+            prev_key: Vec::new(),
         };
-        iter.skip_deleted()?; // the very first entry may be a tombstone
+        iter.skip_deleted_keys()?;
         Ok(iter)
     }
 }
 impl LsmIterator {
-    fn skip_deleted(&mut self) -> Result<()> {
-        while self.inner.is_valid() && self.inner.value().is_empty() {
+    /// Advance past every remaining (older) version of `prev_key`.
+    fn skip_versions_of_prev_key(&mut self) -> Result<()> {
+        while self.inner.is_valid() && self.inner.key().key_ref() == self.prev_key.as_slice() {
             self.inner.next()?;
+        }
+        Ok(())
+    }
+
+    /// With `inner` on the newest version of a user key, stop there unless that version is a
+    /// tombstone; a tombstone hides the whole key, so skip all its versions and try the next key.
+    fn skip_deleted_keys(&mut self) -> Result<()> {
+        while self.inner.is_valid() {
+            self.prev_key.clear();
+            self.prev_key.extend_from_slice(self.inner.key().key_ref());
+            if !self.inner.value().is_empty() {
+                break;
+            }
+            self.skip_versions_of_prev_key()?;
         }
         Ok(())
     }
@@ -75,8 +93,8 @@ impl StorageIterator for LsmIterator {
     }
 
     fn next(&mut self) -> Result<()> {
-        self.inner.next()?;
-        self.skip_deleted()
+        self.skip_versions_of_prev_key()?;
+        self.skip_deleted_keys()
     }
 
     fn num_active_iterators(&self) -> usize {
