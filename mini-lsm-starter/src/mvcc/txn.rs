@@ -44,11 +44,18 @@ pub struct Transaction {
 
 impl Transaction {
     pub fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
-        unimplemented!()
+        if let Some(entry) = self.local_storage.get(key) {
+            let value = entry.value().clone();
+            return Ok(if value.is_empty() { None } else { Some(value) });
+        }
+        self.inner.get_with_ts(key, self.read_ts)
     }
 
     pub fn scan(self: &Arc<Self>, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<TxnIterator> {
-        unimplemented!()
+        let local_iter = TxnLocalIterator::create(Arc::clone(&self.local_storage), lower, upper)?;
+        let storage_iter = self.inner.scan_with_ts(lower, upper, self.read_ts)?;
+        let iter = TwoMergeIterator::create(local_iter, storage_iter)?;
+        TxnIterator::create(Arc::clone(self), iter)
     }
 
     pub fn put(&self, key: &[u8], value: &[u8]) {
@@ -83,23 +90,46 @@ pub struct TxnLocalIterator {
     item: (Bytes, Bytes),
 }
 
+impl TxnLocalIterator {
+    pub fn create(
+        map: Arc<SkipMap<Bytes, Bytes>>,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+    ) -> Result<Self> {
+        let bounds = (
+            lower.map(Bytes::copy_from_slice),
+            upper.map(Bytes::copy_from_slice),
+        );
+        let mut iter = Self::new(map, |map| map.range(bounds), (Bytes::new(), Bytes::new()));
+        iter.next()?;
+        Ok(iter)
+    }
+}
+
 impl StorageIterator for TxnLocalIterator {
     type KeyType<'a> = &'a [u8];
 
     fn value(&self) -> &[u8] {
-        unimplemented!()
+        self.borrow_item().1.as_ref()
     }
 
     fn key(&self) -> &[u8] {
-        unimplemented!()
+        self.borrow_item().0.as_ref()
     }
 
     fn is_valid(&self) -> bool {
-        unimplemented!()
+        !self.borrow_item().0.is_empty()
     }
 
     fn next(&mut self) -> Result<()> {
-        unimplemented!()
+        let next = self
+            .with_iter_mut(|iter| {
+                iter.next()
+                    .map(|entry| (entry.key().clone(), entry.value().clone()))
+            })
+            .unwrap_or_default();
+        self.with_item_mut(|item| *item = next);
+        Ok(())
     }
 }
 
@@ -113,7 +143,7 @@ impl TxnIterator {
         txn: Arc<Transaction>,
         iter: TwoMergeIterator<TxnLocalIterator, FusedIterator<LsmIterator>>,
     ) -> Result<Self> {
-        unimplemented!()
+        Ok(Self { _txn: txn, iter })
     }
 }
 
@@ -136,7 +166,7 @@ impl StorageIterator for TxnIterator {
     }
 
     fn next(&mut self) -> Result<()> {
-        unimplemented!()
+        self.iter.next()
     }
 
     fn num_active_iterators(&self) -> usize {

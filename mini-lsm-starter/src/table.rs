@@ -191,11 +191,14 @@ impl SsTable {
     /// Open SSTable from a file.
     pub fn open(id: usize, block_cache: Option<Arc<BlockCache>>, file: FileObject) -> Result<Self> {
         const U32_SIZE: u64 = std::mem::size_of::<u32>() as u64;
+        const U64_SIZE: u64 = std::mem::size_of::<u64>() as u64;
 
         let size = file.size();
-        // Layout: [blocks][block meta + crc][meta offset: u32][bloom + crc][bloom offset: u32]
-        if size < 2 * U32_SIZE {
-            bail!("sst {id}: file is {size} bytes, too small to hold the meta and bloom offsets");
+        // Layout: [blocks][block meta + crc][meta offset: u32][max_ts: u64][bloom + crc][bloom offset: u32]
+        if size < U32_SIZE + U64_SIZE + U32_SIZE {
+            bail!(
+                "sst {id}: file is {size} bytes, too small to hold the meta, max_ts, and bloom offsets"
+            );
         }
         let read_u32 = |offset: u64| -> Result<u64> {
             let bytes: [u8; 4] = file
@@ -204,6 +207,13 @@ impl SsTable {
                 .expect("read returns exactly the requested length");
             Ok(u32::from_be_bytes(bytes) as u64)
         };
+        let read_u64 = |offset: u64| -> Result<u64> {
+            let bytes: [u8; 8] = file
+                .read(offset, U64_SIZE)?
+                .try_into()
+                .expect("read returns exactly the requested length");
+            Ok(u64::from_be_bytes(bytes))
+        };
 
         let bloom_offset = read_u32(size - U32_SIZE)?;
         if bloom_offset < U32_SIZE || bloom_offset > size - U32_SIZE {
@@ -211,15 +221,18 @@ impl SsTable {
         }
         let bloom = Bloom::decode(&file.read(bloom_offset, size - U32_SIZE - bloom_offset)?)?;
 
-        let meta_end = bloom_offset - U32_SIZE;
-        let block_meta_offset = read_u32(meta_end)?;
-        if block_meta_offset > meta_end {
+        let max_ts_offset = bloom_offset - U64_SIZE;
+        let max_ts = read_u64(max_ts_offset)?;
+
+        let meta_offset_offset = max_ts_offset - U32_SIZE;
+        let block_meta_offset = read_u32(meta_offset_offset)?;
+        if block_meta_offset > meta_offset_offset {
             bail!(
-                "sst {id}: meta offset {block_meta_offset} out of range (meta ends at {meta_end})"
+                "sst {id}: meta offset {block_meta_offset} out of range (meta ends at {meta_offset_offset})"
             );
         }
         let block_meta = BlockMeta::decode_block_meta(
-            file.read(block_meta_offset, meta_end - block_meta_offset)?
+            file.read(block_meta_offset, meta_offset_offset - block_meta_offset)?
                 .as_slice(),
         )?;
         let block_meta_offset = block_meta_offset as usize;
@@ -239,7 +252,7 @@ impl SsTable {
             first_key,
             last_key,
             bloom: Some(bloom),
-            max_ts: 0,
+            max_ts,
         })
     }
 

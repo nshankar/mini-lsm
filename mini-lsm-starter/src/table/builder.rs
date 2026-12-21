@@ -40,6 +40,7 @@ pub struct SsTableBuilder {
     pub(crate) meta: Vec<BlockMeta>,
     block_size: usize,
     bloom_inputs: BloomInputs,
+    max_ts: u64,
 }
 
 impl SsTableBuilder {
@@ -56,6 +57,7 @@ impl SsTableBuilder {
                 key_hashes: Vec::new(),
                 false_positive_rate: 0.01,
             },
+            max_ts: 0,
         }
     }
 
@@ -75,6 +77,7 @@ impl SsTableBuilder {
             self.first_key = key.to_key_vec();
         }
         self.last_key = key.to_key_vec();
+        self.max_ts = self.max_ts.max(key.ts());
         self.bloom_inputs
             .key_hashes
             .push(fingerprint32(key.key_ref()));
@@ -114,6 +117,7 @@ impl SsTableBuilder {
         let mut buf = self.data;
         BlockMeta::encode_block_meta(self.meta.as_slice(), &mut buf);
         buf.put_u32(meta_offset as u32);
+        buf.put_u64(self.max_ts);
 
         let bloom = Bloom::build_from_key_hashes(
             &self.bloom_inputs.key_hashes,
