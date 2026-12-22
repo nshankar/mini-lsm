@@ -12,9 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#![allow(unused_variables)] // TODO(you): remove this lint after implementing this mod
-#![allow(dead_code)] // TODO(you): remove this lint after implementing this mod
-
 use crate::manifest::ManifestRecord;
 use std::collections::HashMap;
 use std::fs::File;
@@ -542,41 +539,26 @@ impl LsmStorageInner {
     pub fn write_batch<T: AsRef<[u8]>>(&self, batch: &[WriteBatchRecord<T>]) -> Result<()> {
         let _write_guard = self.mvcc().write_lock.lock();
         let ts = self.mvcc().latest_commit_ts() + 1;
-        let result = self.write_batch_at_ts(batch, ts);
-        // Publish even if the batch failed partway: records already written at `ts` stay, so `ts`
-        // must never be handed to a later batch. Day 5 makes batches all-or-nothing.
-        self.mvcc().update_commit_ts(ts);
-        result
-    }
-
-    /// Write every record of `batch` at `ts`. The caller holds the MVCC write lock.
-    fn write_batch_at_ts<T: AsRef<[u8]>>(
-        &self,
-        batch: &[WriteBatchRecord<T>],
-        ts: u64,
-    ) -> Result<()> {
-        for record in batch {
-            match record {
-                WriteBatchRecord::Put(key, value) => {
-                    // memtable.put only requires a shared reference so we only need a read lock
-                    self.state.read().memtable.put(
-                        KeySlice::from_slice_with_ts(key.as_ref(), ts),
-                        value.as_ref(),
-                    )?;
-                }
+        let data: Vec<(KeySlice, &[u8])> = batch
+            .iter()
+            .map(|record| match record {
+                WriteBatchRecord::Put(key, value) => (
+                    KeySlice::from_slice_with_ts(key.as_ref(), ts),
+                    value.as_ref(),
+                ),
                 WriteBatchRecord::Del(key) => {
-                    self.state
-                        .read()
-                        .memtable
-                        .put(KeySlice::from_slice_with_ts(key.as_ref(), ts), &[])?;
+                    (KeySlice::from_slice_with_ts(key.as_ref(), ts), &[][..])
                 }
-            }
+            })
+            .collect();
+        // The whole batch goes to one memtable and one WAL
+        self.state.read().memtable.put_batch(&data)?;
+        self.mvcc().update_commit_ts(ts);
 
+        if self.state.read().memtable.approximate_size() > self.options.target_sst_size {
+            let state_lock = self.state_lock.lock();
             if self.state.read().memtable.approximate_size() > self.options.target_sst_size {
-                let state_lock = self.state_lock.lock();
-                if self.state.read().memtable.approximate_size() > self.options.target_sst_size {
-                    self.force_freeze_memtable(&state_lock)?
-                }
+                self.force_freeze_memtable(&state_lock)?
             }
         }
         Ok(())

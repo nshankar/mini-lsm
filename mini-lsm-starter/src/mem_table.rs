@@ -12,9 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#![allow(unused_variables)] // TODO(you): remove this lint after implementing this mod
-#![allow(dead_code)] // TODO(you): remove this lint after implementing this mod
-
 use std::ops::Bound;
 use std::path::Path;
 use std::sync::Arc;
@@ -121,25 +118,27 @@ impl MemTable {
     /// Week 2 Day 6: also append the data to the write-ahead log.
     /// Week 3 Day 5: route the write through the batch WAL implementation.
     pub fn put(&self, key: KeySlice, value: &[u8]) -> Result<()> {
-        // Log first, so a write that fails to log is never visible in the memtable.
-        if let Some(wal) = &self.wal {
-            wal.put(key, value)?;
-        }
-        self.map.insert(
-            KeyBytes::from_bytes_with_ts(Bytes::copy_from_slice(key.key_ref()), key.ts()),
-            Bytes::copy_from_slice(value),
-        );
-
-        // Approximate: re-putting the same key@ts (e.g. twice in one batch) is not subtracted.
-        let entry_size = key.raw_len() + value.len();
-        self.approximate_size
-            .fetch_add(entry_size, Ordering::Relaxed);
-        Ok(())
+        self.put_batch(&[(key, value)])
     }
 
     /// Week 3 Day 5: put a batch of key-value pairs.
     pub fn put_batch(&self, data: &[(KeySlice, &[u8])]) -> Result<()> {
-        unimplemented!()
+        // Log the whole batch first, so a batch that fails to log is never visible in memory.
+        if let Some(wal) = &self.wal {
+            wal.put_batch(data)?;
+        }
+        let mut batch_size = 0;
+        for (key, value) in data {
+            self.map.insert(
+                KeyBytes::from_bytes_with_ts(Bytes::copy_from_slice(key.key_ref()), key.ts()),
+                Bytes::copy_from_slice(value),
+            );
+            // approximate size doesn't account for duplicate keys
+            batch_size += key.raw_len() + value.len();
+        }
+        self.approximate_size
+            .fetch_add(batch_size, Ordering::Relaxed);
+        Ok(())
     }
 
     pub fn sync_wal(&self) -> Result<()> {

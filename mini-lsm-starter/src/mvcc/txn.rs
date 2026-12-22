@@ -18,10 +18,13 @@
 use std::{
     collections::HashSet,
     ops::Bound,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
-use anyhow::Result;
+use anyhow::{Result, bail, ensure};
 use bytes::Bytes;
 use crossbeam_skiplist::SkipMap;
 use ouroboros::self_referencing;
@@ -30,7 +33,7 @@ use parking_lot::Mutex;
 use crate::{
     iterators::{StorageIterator, two_merge_iterator::TwoMergeIterator},
     lsm_iterator::{FusedIterator, LsmIterator},
-    lsm_storage::LsmStorageInner,
+    lsm_storage::{LsmStorageInner, WriteBatchRecord},
     mvcc::watermark::Watermark,
 };
 
@@ -46,7 +49,12 @@ pub struct Transaction {
 }
 
 impl Transaction {
+    fn is_committed(&self) -> bool {
+        self.committed.load(Ordering::SeqCst)
+    }
+
     pub fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+        ensure!(!self.is_committed(), "transaction already committed");
         if let Some(entry) = self.local_storage.get(key) {
             let value = entry.value().clone();
             return Ok(if value.is_empty() { None } else { Some(value) });
@@ -55,22 +63,49 @@ impl Transaction {
     }
 
     pub fn scan(self: &Arc<Self>, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<TxnIterator> {
+        ensure!(!self.is_committed(), "transaction already committed");
         let local_iter = TxnLocalIterator::create(Arc::clone(&self.local_storage), lower, upper)?;
         let storage_iter = self.inner.scan_with_ts(lower, upper, self.read_ts)?;
         let iter = TwoMergeIterator::create(local_iter, storage_iter)?;
         TxnIterator::create(Arc::clone(self), iter)
     }
 
+    /// Panics after commit; the `()` signature leaves no way to return an error.
     pub fn put(&self, key: &[u8], value: &[u8]) {
-        unimplemented!()
+        assert!(!self.is_committed(), "transaction already committed");
+        self.local_storage
+            .insert(Bytes::copy_from_slice(key), Bytes::copy_from_slice(value));
     }
 
+    /// An empty value is a tombstone, as in the memtable. Panics after commit, like `put`.
     pub fn delete(&self, key: &[u8]) {
-        unimplemented!()
+        assert!(!self.is_committed(), "transaction already committed");
+        self.local_storage
+            .insert(Bytes::copy_from_slice(key), Bytes::new());
     }
 
     pub fn commit(&self) -> Result<()> {
-        unimplemented!()
+        if self
+            .committed
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            bail!("transaction already committed");
+        }
+        let batch: Vec<_> = self
+            .local_storage
+            .iter()
+            .map(|entry| {
+                let key = entry.key().clone();
+                let value = entry.value().clone();
+                if value.is_empty() {
+                    WriteBatchRecord::Del(key)
+                } else {
+                    WriteBatchRecord::Put(key, value)
+                }
+            })
+            .collect();
+        self.inner.write_batch(&batch)
     }
 }
 
@@ -148,7 +183,18 @@ impl TxnIterator {
         txn: Arc<Transaction>,
         iter: TwoMergeIterator<TxnLocalIterator, FusedIterator<LsmIterator>>,
     ) -> Result<Self> {
-        Ok(Self { _txn: txn, iter })
+        let mut iter = Self { _txn: txn, iter };
+        iter.skip_deletes()?;
+        Ok(iter)
+    }
+
+    /// Skip local tombstones. The merge already dropped the engine value each one shadows, and
+    /// `LsmIterator` already hides engine tombstones.
+    fn skip_deletes(&mut self) -> Result<()> {
+        while self.iter.is_valid() && self.iter.value().is_empty() {
+            self.iter.next()?;
+        }
+        Ok(())
     }
 }
 
@@ -171,7 +217,8 @@ impl StorageIterator for TxnIterator {
     }
 
     fn next(&mut self) -> Result<()> {
-        self.iter.next()
+        self.iter.next()?;
+        self.skip_deletes()
     }
 
     fn num_active_iterators(&self) -> usize {
