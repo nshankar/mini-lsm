@@ -157,11 +157,13 @@ fn ssts_by_id(snapshot: &LsmStorageState, ids: &[usize]) -> Result<Vec<Arc<SsTab
 
 impl LsmStorageInner {
     fn compact(&self, task: &CompactionTask) -> Result<Vec<Arc<SsTable>>> {
+        let bottom_level = task.compact_to_bottom_level();
         match task {
             CompactionTask::Leveled(task) => self.compact_upper_into_lower(
                 task.upper_level,
                 &task.upper_level_sst_ids,
                 &task.lower_level_sst_ids,
+                bottom_level,
             ),
             CompactionTask::Tiered(task) => {
                 let snapshot = self.snapshot();
@@ -174,12 +176,13 @@ impl LsmStorageInner {
                         )?))
                     })
                     .collect::<Result<Vec<_>>>()?;
-                self.compact_from_iter(MergeIterator::create(iters))
+                self.compact_from_iter(MergeIterator::create(iters), bottom_level)
             }
             CompactionTask::Simple(task) => self.compact_upper_into_lower(
                 task.upper_level,
                 &task.upper_level_sst_ids,
                 &task.lower_level_sst_ids,
+                bottom_level,
             ),
             CompactionTask::ForceFullCompaction {
                 l0_sstables,
@@ -190,7 +193,7 @@ impl LsmStorageInner {
                     .into_iter()
                     .map(|table| Ok(Box::new(SsTableIterator::create_and_seek_to_first(table)?)))
                     .collect::<Result<Vec<_>>>()?;
-                self.compact_from_iter(MergeIterator::create(iters))
+                self.compact_from_iter(MergeIterator::create(iters), bottom_level)
             }
         }
     }
@@ -200,6 +203,7 @@ impl LsmStorageInner {
         upper_level: Option<usize>,
         upper_level_sst_ids: &[usize],
         lower_level_sst_ids: &[usize],
+        bottom_level: bool,
     ) -> Result<Vec<Arc<SsTable>>> {
         let snapshot = self.snapshot();
         let lower = SstConcatIterator::create_and_seek_to_first(ssts_by_id(
@@ -215,11 +219,11 @@ impl LsmStorageInner {
                     .map(|table| Ok(Box::new(SsTableIterator::create_and_seek_to_first(table)?)))
                     .collect::<Result<Vec<_>>>()?;
                 let upper = MergeIterator::create(iters);
-                self.compact_from_iter(TwoMergeIterator::create(upper, lower)?)
+                self.compact_from_iter(TwoMergeIterator::create(upper, lower)?, bottom_level)
             }
             Some(_) => {
                 let upper = SstConcatIterator::create_and_seek_to_first(upper_tables)?;
-                self.compact_from_iter(TwoMergeIterator::create(upper, lower)?)
+                self.compact_from_iter(TwoMergeIterator::create(upper, lower)?, bottom_level)
             }
         }
     }
@@ -227,6 +231,7 @@ impl LsmStorageInner {
     fn compact_from_iter(
         &self,
         mut iter: impl 'static + for<'a> StorageIterator<KeyType<'a> = KeySlice<'a>>,
+        bottom_level: bool,
     ) -> Result<Vec<Arc<SsTable>>> {
         let new_builder = || SsTableBuilder::new(self.options.block_size);
         let finish = |builder: SsTableBuilder| -> Result<Arc<SsTable>> {
@@ -240,25 +245,33 @@ impl LsmStorageInner {
 
         let mut output = Vec::new();
         let mut builder = new_builder();
-        let mut has_entries = false;
-        // User key of the last entry added; every version of one user key goes into one SST.
+        // User key of the last entry examined; every version of one user key goes into one SST.
         let mut last_user_key = Vec::new();
+        let watermark = self.mvcc().watermark();
         while iter.is_valid() {
-            // Every version is kept, tombstones included, until a watermark says which versions
-            // no snapshot can read (Day 4).
-            if has_entries
-                && builder.estimated_size() >= self.options.target_sst_size
-                && iter.key().key_ref() != last_user_key.as_slice()
-            {
-                output.push(finish(std::mem::replace(&mut builder, new_builder()))?);
+            let key = iter.key();
+            // A tombstone at or below the watermark can be safetly dropped
+            let drop_tombstone = bottom_level && key.ts() <= watermark && iter.value().is_empty();
+            if !drop_tombstone {
+                if !builder.is_empty()
+                    && builder.estimated_size() >= self.options.target_sst_size
+                    && key.key_ref() != last_user_key.as_slice()
+                {
+                    output.push(finish(std::mem::replace(&mut builder, new_builder()))?);
+                }
+                builder.add(key, iter.value());
             }
-            builder.add(iter.key(), iter.value());
-            has_entries = true;
-            last_user_key.clear();
-            last_user_key.extend_from_slice(iter.key().key_ref());
-            iter.next()?;
+            last_user_key = key.key_ref().to_vec();
+            // For each key, keep all versions > watermark and 1 version <= watermark. Skip the rest.
+            if key.ts() <= watermark {
+                while iter.is_valid() && iter.key().key_ref() == last_user_key.as_slice() {
+                    iter.next()?;
+                }
+            } else {
+                iter.next()?;
+            }
         }
-        if has_entries {
+        if !builder.is_empty() {
             output.push(finish(builder)?);
         }
         Ok(output)

@@ -103,6 +103,11 @@ impl SsTableBuilder {
         self.data.len() - self.meta.len() * std::mem::size_of::<u32>()
     }
 
+    /// Whether nothing has been added, counting the block still being built.
+    pub fn is_empty(&self) -> bool {
+        self.meta.is_empty() && self.builder.is_empty()
+    }
+
     /// Builds the SSTable and writes it to the given path. Use the `FileObject` structure to manipulate the disk objects.
     pub fn build(
         #[allow(unused_mut)] mut self,
